@@ -1,0 +1,12 @@
+{
+  "name": "tokens-gg",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TOKENS.GG: site e login com Discord",
+  "scripts": {
+    "start": "node --env-file=.env server.js"
+  },
+  "engines": {
+    "node": ">=20.6"
+  }
+}

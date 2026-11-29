@@ -1,0 +1,3 @@
+cmd na barra de cima 
+
+npm start
