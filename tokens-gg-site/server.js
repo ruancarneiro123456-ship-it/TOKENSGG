@@ -432,7 +432,7 @@ const routes = {
     console.warn('Gateway recusou a credencial, gerando Pix simulado para teste...');
     pix = {
       copyPaste: '00020126580014br.gov.bcb.pix...[PIX_SIMULADO_TESTE]',
-      qr: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+      qr: 'https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=PIX_SIMULADO_TESTE'
     };
   }
 
