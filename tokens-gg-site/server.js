@@ -247,10 +247,7 @@ function walletView(r) {
 }
 
 // ---------- carteira ----------
-async function createPixCharge(/* deposit */) {
-  // Integre aqui seu gateway de PIX (Mercado Pago, Asaas, EFI, etc.): crie a cobrança e devolva
-  // { copyPaste: '000201...', qr: 'data:image/png;base64,...' }. O saldo só entra no webhook /webhooks/pix.
-  async function createPixCharge(depositId) {
+async function createPixCharge(depositId) {
   const dep = db.deposits[depositId];
   if (!dep) {
     fail(404, 'Depósito não encontrado.');
@@ -262,7 +259,7 @@ async function createPixCharge(/* deposit */) {
     const response = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
       headers: {
-        'Authorization': 'APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712', // Cole seu Access Token do Mercado Pago aqui entre as aspas
+        'Authorization': 'APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712',
         'Content-Type': 'application/json',
         'X-Idempotency-Key': `dep-${depositId}-${Date.now()}`
       },
@@ -293,6 +290,8 @@ async function createPixCharge(/* deposit */) {
   } catch (error) {
     console.error('Erro na requisição do Pix:', error);
     fail(500, 'Erro interno ao conectar com o gateway.');
+  }
+}
   }
 }
 function creditDeposit(dep) {
