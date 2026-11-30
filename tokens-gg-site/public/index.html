@@ -524,11 +524,12 @@ function openRoom(q,pm){
   var n=q.mode,players=[];
   if(pm){
     doneMatches[pm.id]=true;
-    var fill=pm.bots.slice(),mem=P?P.members:[];
-    mem.forEach(function(m){var mine=!!(S.user&&m.id===S.user.id);players.push({id:m.id,name:mine?(S.epic||m.epic||m.name):(m.epic||m.name),team:'A',me:mine,dep:mine?false:m.dep})});
-    if(!players.some(function(p){return p.me}))players.unshift({id:S.user&&S.user.id,name:S.epic||'Você',team:'A',me:true,dep:false});
-    while(players.length<n)players.push({name:fill.shift()||'Bot',team:'A',dep:false});
-    for(var k=0;k<n;k++)players.push({name:fill.shift()||'Bot',team:'B',dep:false});
+    // "A"/"B" do servidor -> do ponto de vista de quem abre a sala: o seu lado sempre vira "Seu time"
+    var mem=P?P.members:[],myId=S.user&&S.user.id,mySide=(pm.teams&&pm.teams[myId])||'A';
+    var view=function(side){return side===mySide?'A':'B'};
+    mem.forEach(function(m){var mine=m.id===myId;players.push({id:m.id,name:mine?(S.epic||m.epic||m.name):(m.epic||m.name),team:view((pm.teams&&pm.teams[m.id])||'A'),me:mine,dep:mine?false:m.dep})});
+    ['A','B'].forEach(function(side){((pm.botsBy&&pm.botsBy[side])||[]).forEach(function(nm){players.push({name:nm,team:view(side),dep:false})})});
+    players.sort(function(x,y){return x.team===y.team?0:(x.team==='A'?-1:1)});
   }else{
     var names=BOTS.slice().sort(function(){return Math.random()-.5});
     players.push({name:S.epic,team:'A',me:true,dep:false});
@@ -809,6 +810,20 @@ function setParty(v){
   if(key!==partyKey){partyKey=key;renderParty();renderJoinBtn()}
   renderQueue();afterParty();
 }
+/* diz se o grupo cabe no formato escolhido (o servidor valida de novo) */
+function partyIssue(){
+  if(!P)return '';
+  var n=P.members.length,mode=sel.mode;
+  if(P.play==='split'){
+    var a=P.members.filter(function(m){return m.team==='A'}).length,b=n-a;
+    if(n<2)return 'Para dividir o grupo em dois times são necessários ao menos 2 jogadores.';
+    if(!a||!b)return 'Cada time precisa de ao menos 1 jogador do grupo.';
+    if(Math.max(a,b)>mode)return 'Um time tem '+Math.max(a,b)+' jogadores e não cabe em '+mode+'v'+mode+'. Escolha um formato maior ou reorganize os times.';
+    return '';
+  }
+  if(n>mode)return 'O grupo tem '+n+' jogadores juntos no mesmo time. Escolha '+n+'v'+n+' ou maior, ou mude para "Dividido".';
+  return '';
+}
 function partyCall(url,body){
   body=body||{};if(S.epic&&body.epic===undefined)body.epic=S.epic;
   return api('POST',url,body).then(function(v){setParty(v);return v}).catch(function(e){toast(e.message);throw e});
@@ -825,15 +840,22 @@ function renderParty(){
       '<button class="btn block" data-pa="create">Criar grupo</button>'+
       '<div class="inv"><input type="text" id="pCode" maxlength="8" placeholder="Código do grupo" autocomplete="off" aria-label="Código do grupo"><button class="btn ghost" data-pa="join">Entrar</button></div>';
   }else{
-    var lead=P.leader===S.user.id,locked=!!P.match;
+    var lead=P.leader===S.user.id,locked=!!P.match,split=P.play==='split';
+    if(P.members.length>1||split){
+      h+='<div class="field" style="margin-bottom:14px"><span class="lbl" style="display:block;font-family:var(--font-mono);font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-bottom:8px">Como o grupo joga</span>'+
+        '<div class="row"><button class="opt" style="flex:1" data-pa="play" data-v="together" aria-pressed="'+(!split)+'"'+(lead&&!locked?'':' disabled')+'>Juntos<small>Mesmo time, contra outros</small></button>'+
+        '<button class="opt" style="flex:1" data-pa="play" data-v="split" aria-pressed="'+split+'"'+(lead&&!locked?'':' disabled')+'>Dividido<small>Dois times, grupo contra grupo</small></button></div></div>';
+    }
     h+='<div class="ids">'+P.members.map(function(m){
       return '<div class="idrow"><span class="who"><i class="av">'+esc((m.name||'?').charAt(0).toUpperCase())+'</i>'+esc(m.name)+(m.id===S.user.id?' (você)':'')+'</span><span class="btns" style="align-items:center">'+
         (m.id===P.leader?'<span class="tag lead">líder</span>':'')+
+        (split?'<button class="btn ghost" data-pa="team" data-id="'+esc(m.id)+'"'+(lead&&!locked?'':' disabled')+' title="Trocar de time">Time '+esc(m.team)+'</button>':'')+
         (lead&&m.id!==S.user.id&&!locked?'<button class="btn ghost" data-pa="kick" data-id="'+esc(m.id)+'">Remover</button>':'')+'</span></div>'}).join('')+'</div>';
     h+='<div class="idrow" style="margin-bottom:12px"><span>Código: <span class="code">'+esc(P.code)+'</span></span><button class="btn ghost" data-pa="copycode" data-v="'+esc(P.code)+'">Copiar</button></div>';
     if(lead&&!locked&&P.members.length<4)h+='<div class="inv"><input type="text" id="pInv" maxlength="32" placeholder="Usuário do Discord" autocomplete="off" aria-label="Usuário do Discord para convidar"><button class="btn" data-pa="invite">Convidar</button></div>';
     if(P.invites.length)h+='<p class="hint" style="margin:0 0 8px">Convites pendentes: '+P.invites.map(function(i){return esc(i.name)}).join(', ')+'</p>';
-    if(P.members.length>sel.mode)h+='<p class="warn">O grupo tem '+P.members.length+' jogadores. Escolha '+P.members.length+'v'+P.members.length+' ou maior.</p>';
+    var issue=partyIssue();
+    if(issue)h+='<p class="warn">'+esc(issue)+'</p>';
     else if(!lead)h+='<p class="hint" style="margin:0 0 8px">O líder escolhe o formato e entra na fila por todos.</p>';
     h+='<button class="btn ghost block" style="margin-top:10px;padding:12px" data-pa="leave">Sair do grupo</button>';
   }
@@ -852,6 +874,8 @@ $('#partyPanel').addEventListener('click',function(e){
   else if(a==='decline')call=partyCall('/api/party/decline',{partyId:id});
   else if(a==='leave')call=partyCall('/api/party/leave');
   else if(a==='kick')call=partyCall('/api/party/kick',{userId:id});
+  else if(a==='play')call=partyCall('/api/party/play',{play:b.dataset.v});
+  else if(a==='team')call=partyCall('/api/party/team',{userId:id});
   else if(a==='invite'){var u=($('#pInv').value||'').trim();if(u.length<2){toast('Informe o usuário do Discord.');return}
     call=partyCall('/api/party/invite',{username:u}).then(function(){toast('Convite enviado a '+u);var i=document.getElementById('pInv');if(i)i.value=''})}
   if(call)call.catch(function(){});
