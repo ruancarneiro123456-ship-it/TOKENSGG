@@ -190,7 +190,7 @@ function serveStatic(req, res, pathname) {
 
 // ---------- armazenamento (arquivo JSON, ok para começar; troque por Postgres/SQLite ao crescer) ----------
 const DEMO = env.DEMO === '1' || (!PROD && env.DEMO !== '0'); // PIX e resultados simulados
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = env.DATA_DIR || path.join(__dirname, 'data'); // no Render com Disk: DATA_DIR=/var/data
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const FEE_PCT = 10;
 const BET_FEE_C = 50; // centavos
@@ -247,7 +247,7 @@ function walletView(r) {
 }
 
 // ---------- carteira ----------
-function createPixCharge(/* deposit */) {
+async function createPixCharge(/* deposit */) {
   // Integre aqui seu gateway de PIX (Mercado Pago, Asaas, EFI, etc.): crie a cobrança e devolva
   // { copyPaste: '000201...', qr: 'data:image/png;base64,...' }. O saldo só entra no webhook /webhooks/pix.
   fail(501, 'Depósito por PIX ainda não está configurado.');
@@ -370,12 +370,12 @@ function prune(userId) {
 const routes = {
   'GET /api/wallet': ({ rec }) => walletView(rec),
 
-  'POST /api/wallet/deposit': ({ rec, body }) => {
+  'POST /api/wallet/deposit': async ({ rec, body }) => {
     const c = cents(body.amount);
     if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
     if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
     const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
-    const pix = DEMO ? null : createPixCharge(dep);
+    const pix = DEMO ? null : await createPixCharge(dep);
     db.deposits[dep.id] = dep;
     persist();
     return { id: dep.id, amount: c / 100, demo: DEMO, pix };
@@ -603,7 +603,7 @@ async function handleApi(req, res, url) {
   const h = routes[req.method + ' ' + url.pathname];
   if (!h) fail(404, 'Rota inexistente.');
   const rec = db.users[user.id] || upsertUser(user);
-  return json(res, 200, h({ user, rec, body }));
+  return json(res, 200, await h({ user, rec, body }));
 }
 async function handleWebhook(req, res) {
   // Gateway de PIX avisa aqui que um depósito foi pago. Ajuste a validação ao formato do seu gateway.
