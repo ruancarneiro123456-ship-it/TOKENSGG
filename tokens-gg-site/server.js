@@ -415,7 +415,7 @@ const routes = {
     if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
     if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
     const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
-    const pix = DEMO ? null : await createPixCharge(dep);
+    const pix = DEMO ? null : await createPixCharge(des.id);
     db.deposits[dep.id] = dep;
     persist();
     return { id: dep.id, amount: c / 100, demo: DEMO, pix };
