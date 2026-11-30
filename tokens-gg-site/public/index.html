@@ -453,6 +453,9 @@ function applyWallet(w){
     $('#protoNote').textContent=w.demo?'Modo demonstração: pagamentos PIX, adversários e resultados das partidas são simulados.':'Adversários e matchmaking ainda são simulados.';
   }
   if(!$('#pHist').hidden)renderHist();
+  // pagou o PIX pela sala: assim que o saldo cobre a aposta, deposita sozinho
+  if(R&&R.autoDep&&R.phase==='deposit'&&!R.holding&&!me().dep&&S.balance>=R.q.stake+BET_FEE-1e-9)act('deposit');
+  else if(R&&R.pix&&R.phase==='deposit'&&!me().dep)renderRoom();
 }
 function loadWallet(){if(REAL&&S.user)api('GET','/api/wallet').then(applyWallet).catch(function(){})}
 
@@ -588,9 +591,11 @@ function actionHtml(){
   switch(R.phase){
   case 'deposit':
     if(m.dep)return '<h2>Depósito feito</h2><p>Aguardando os outros jogadores depositarem. A aposta fica retida até o resultado.</p>';
-    var tot=q.stake+BET_FEE,short=S.balance<tot;
+    var tot=q.stake+BET_FEE,short=S.balance<tot-1e-9;
+    if(R.pix&&short)return pixHtml();
+    if(R.pix&&!short)return '<h2>Pagamento confirmado</h2><p class="pulse" style="margin:0">Depositando na sala...</p>';
     return '<h2>Deposite '+fmt(tot)+' para entrar</h2><p>Aposta de '+fmt(q.stake)+' mais taxa de depósito de '+fmt(BET_FEE)+'. A aposta fica retida até a partida terminar. Se a sala for cancelada antes de todos depositarem, você recebe o estorno total.</p>'+
-      (short?'<p class="neg">Saldo insuficiente. Faltam '+fmt(tot-S.balance)+'.</p><button class="btn" data-act="topup">Adicionar saldo</button>':'<button class="btn" data-act="deposit">Depositar '+fmt(tot)+'</button>');
+      (short?'<p class="neg">Saldo insuficiente. Faltam '+fmt(tot-S.balance)+'.</p><div class="btns">'+(REAL?'<button class="btn" data-act="payPix">Pagar '+fmt(needAmt())+' com PIX</button>':'')+'<button class="btn'+(REAL?' ghost':'')+'" data-act="topup">Adicionar saldo</button></div>':'<button class="btn" data-act="deposit">Depositar '+fmt(tot)+'</button>');
   case 'invite':
     return '<h2>Convidem-se no Fortnite</h2><ol><li>Abra o Fortnite e adicione os adversários pelo ID da Epic.</li><li>Um jogador do seu time cria o grupo e convida todos.</li><li>Configurem a partida: <strong>'+esc(q.type)+'</strong>, '+q.mode+'v'+q.mode+'.</li></ol>'+
       '<div class="ids">'+opps.map(function(p){return '<div class="idrow"><code>'+esc(p.name)+'</code><button class="btn ghost" data-act="copy" data-v="'+esc(p.name)+'">Copiar ID</button></div>'}).join('')+'</div>'+
@@ -618,6 +623,22 @@ function actionHtml(){
   }
   return '';
 }
+/* valor que falta para cobrir aposta + taxa, em reais (calculado em centavos para não errar arredondamento) */
+function needAmt(){return Math.max(0,Math.round((R.q.stake+BET_FEE)*100)-Math.round(S.balance*100))/100}
+function pixHtml(){
+  var d=R.pix,h='<h2>Pague o PIX para entrar</h2><p>Valor: <strong>'+fmt(d.amount)+'</strong>. Quando o pagamento for confirmado, a aposta de '+fmt(R.q.stake)+' (mais a taxa de '+fmt(BET_FEE)+') é depositada na sala automaticamente.</p>';
+  if(d.pix&&d.pix.qr)h+='<img alt="QR Code PIX" src="'+esc(d.pix.qr)+'" style="display:block;margin:0 auto 12px;max-width:200px;background:#fff;padding:8px">';
+  if(d.pix&&d.pix.copyPaste)h+='<div class="idrow" style="margin-bottom:12px"><code>'+esc(d.pix.copyPaste)+'</code><button class="btn ghost" data-act="copypix" data-v="'+esc(d.pix.copyPaste)+'">Copiar</button></div>';
+  h+='<div class="btns">';
+  if(d.demo)h+='<button class="btn" data-act="simPix">Simular pagamento do PIX</button>';
+  else h+='<span class="hint pulse" style="margin:0;align-self:center">Aguardando pagamento...</span>';
+  return h+'<button class="btn ghost" data-act="cancelPix">Voltar</button></div>';
+}
+var fpT=null;
+function fastPoll(){
+  clearInterval(fpT);
+  fpT=setInterval(function(){if(!R||!R.pix||R.phase!=='deposit'||me().dep){clearInterval(fpT);return}loadWallet()},2500);
+}
 function simHtml(){
   var b='';
   if(R.phase==='deposit'||R.phase==='invite'||R.phase==='playing'||R.phase==='result')b='<button class="btn ghost" data-sim="oppclaim">Adversário declara vitória</button>';
@@ -643,16 +664,32 @@ function finish(o){
 }
 function act(a,el){
   if(!R)return;
-  if(a==='deposit'){var q=R.q;var tot=q.stake+BET_FEE;if(S.balance<tot){openModal('dep');return}
+  if(a==='deposit'){var q=R.q;var tot=q.stake+BET_FEE;if(S.balance<tot-1e-9){openModal('dep');return}
     if(REAL){
-      var rid=R.id;
+      if(R.holding)return;
+      var rid=R.id;R.holding=true;
       api('POST','/api/match/hold',{ref:rid,mode:q.mode,type:q.type,stake:q.stake}).then(function(w){
+        if(R&&R.id===rid){R.pix=null;R.autoDep=false}
         applyWallet(w);if(!R||R.id!==rid)return;
         me().dep=true;sys(S.epic+' depositou.');checkDeposits();renderRoom();
-      }).catch(function(e){toast(e.message);if(e.status===402)openModal('dep')});
+      }).catch(function(e){toast(e.message);if(R&&R.id===rid){R.autoDep=false;renderRoom()}if(e.status===402)openModal('dep')})
+        .then(function(){if(R&&R.id===rid)R.holding=false});
       return;
     }
     S.balance-=tot;addTx('Aposta retida · Fortnite '+q.mode+'v'+q.mode,-q.stake,'Retido');addTx('Taxa de depósito',-BET_FEE);me().dep=true;save();renderBal();sys(S.epic+' depositou.');checkDeposits();renderRoom()}
+  else if(a==='payPix'){
+    var need=needAmt(),pid=R.id;if(!(need>0))return;
+    el.disabled=true;
+    api('POST','/api/wallet/deposit',{amount:need}).then(function(d){
+      if(!R||R.id!==pid)return;R.pix=d;R.autoDep=true;renderRoom();fastPoll();
+    }).catch(function(e){el.disabled=false;toast(e.message)});
+  }
+  else if(a==='copypix'){var cv=el.dataset.v;try{navigator.clipboard.writeText(cv).then(function(){toast('Código PIX copiado')},function(){toast('Não foi possível copiar')})}catch(x){toast('Não foi possível copiar')}}
+  else if(a==='simPix'){
+    el.disabled=true;
+    api('POST','/api/dev/deposit-confirm',{id:R.pix.id}).then(applyWallet).catch(function(e){el.disabled=false;toast(e.message)});
+  }
+  else if(a==='cancelPix'){R.pix=null;R.autoDep=false;renderRoom()}
   else if(a==='topup'){$('#depAmt').value=Math.ceil((R.q.stake+BET_FEE-S.balance)*100)/100;openModal('dep')}
   else if(a==='cancel'){var m=me();
     if(REAL){
