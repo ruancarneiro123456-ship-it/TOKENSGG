@@ -313,14 +313,16 @@ function partyView(userId) {
       id: p.id,
       code: p.code,
       leader: p.leader,
+      play: p.play,
       members: p.members.map((id) => ({
         id,
         name: nameOf(id),
+        team: p.teams[id] || 'A',
         epic: epics.get(id) || '',
         dep: Boolean(m && m.status === 'room' && db.users[id] && db.users[id].holds[m.id]),
       })),
       invites: Object.keys(p.invites).map((id) => ({ id, name: nameOf(id) })),
-      match: m && { id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, found: m.found, total: m.total, bots: m.bots },
+      match: m && { id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, found: m.found, total: m.total, split: m.split, teams: m.teams, botsBy: m.botsBy },
     },
   };
 }
@@ -329,6 +331,7 @@ function leaveParty(userId) {
   partyOf.delete(userId);
   if (!p) return;
   p.members = p.members.filter((id) => id !== userId);
+  delete p.teams[userId];
   if (p.match && p.match.status === 'queue') p.match = null;
   if (!p.members.length) return void parties.delete(p.id);
   if (p.leader === userId) p.leader = p.members[0];
@@ -347,9 +350,16 @@ function joinParty(p, userId) {
   if (partyOf.has(userId)) fail(409, 'Você já está em um grupo. Saia dele antes.');
   if (p.match) fail(409, 'O grupo está em uma partida.');
   if (p.members.length >= 4) fail(409, 'O grupo está cheio (máximo 4).');
+  assignTeam(p, userId);
   p.members.push(userId);
   partyOf.set(userId, p.id);
   delete p.invites[userId];
+}
+// novo membro entra no time com menos gente (usado quando o grupo joga dividido em dois times)
+function assignTeam(p, id) {
+  const a = p.members.filter((m) => p.teams[m] === 'A').length;
+  const b = p.members.filter((m) => p.teams[m] === 'B').length;
+  p.teams[id] = a <= b ? 'A' : 'B';
 }
 function prune(userId) {
   const p = parties.get(partyOf.get(userId));
@@ -442,7 +452,7 @@ const routes = {
   'POST /api/party/create': ({ user, body }) => {
     if (partyOf.has(user.id)) fail(409, 'Você já está em um grupo.');
     noteEpic(user.id, body.epic);
-    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null };
+    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null, play: 'together', teams: { [user.id]: 'A' } };
     parties.set(p.id, p);
     partyOf.set(user.id, p.id);
     return partyView(user.id);
@@ -502,10 +512,38 @@ const routes = {
     const mode = Number(body.mode);
     const stake = Number(body.stake);
     if (![1, 2, 3, 4].includes(mode) || !TYPE_NAMES.includes(body.type) || !(stake >= 1 && stake <= 1000)) fail(400, 'Configuração inválida.');
-    if (p.members.length > mode) fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
-    const total = mode * 2;
-    const bots = BOTS.slice().sort(() => Math.random() - 0.5).slice(0, total - p.members.length);
-    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total, found: p.members.length, bots, t: Date.now() };
+    const split = p.play === 'split';
+    const teams = {};
+    p.members.forEach((id) => (teams[id] = split ? p.teams[id] || 'A' : 'A'));
+    const nA = p.members.filter((id) => teams[id] === 'A').length;
+    const nB = p.members.length - nA;
+    if (split) {
+      if (p.members.length < 2) fail(409, 'Para dividir o grupo em dois times são necessários ao menos 2 jogadores.');
+      if (!nA || !nB) fail(409, 'Cada time precisa de ao menos 1 jogador do grupo.');
+      if (Math.max(nA, nB) > mode) fail(409, `Um time tem ${Math.max(nA, nB)} jogadores e não cabe em ${mode}v${mode}. Escolha um formato maior ou reorganize os times.`);
+    } else if (p.members.length > mode) {
+      fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
+    }
+    // vagas que sobram em cada time são preenchidas por adversários/colegas simulados
+    const need = { A: mode - nA, B: mode - nB };
+    const names = BOTS.slice().sort(() => Math.random() - 0.5);
+    const botsBy = { A: names.slice(0, need.A), B: names.slice(need.A, need.A + need.B) };
+    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total: mode * 2, found: p.members.length, split, teams, botsBy, t: Date.now() };
+    return partyView(user.id);
+  },
+  'POST /api/party/play': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    if (!['together', 'split'].includes(body.play)) fail(400, 'Modo inválido.');
+    p.play = body.play;
+    return partyView(user.id);
+  },
+  'POST /api/party/team': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    const id = String(body.userId);
+    if (!p.members.includes(id)) fail(400, 'Jogador inválido.');
+    p.teams[id] = p.teams[id] === 'B' ? 'A' : 'B';
     return partyView(user.id);
   },
   'POST /api/party/queue/cancel': ({ user }) => {
