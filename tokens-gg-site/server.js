@@ -291,6 +291,7 @@ async function createPixCharge(depositId) {
     console.error('Erro na requisição do Pix:', error);
     fail(500, 'Erro interno ao conectar com o gateway.');
   }
+}
 function creditDeposit(dep) {
   if (dep.status !== 'pendente') return false;
   const r = db.users[dep.userId];
