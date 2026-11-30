@@ -248,8 +248,11 @@ function walletView(r) {
 
 // ---------- carteira ----------
 async function createPixCharge(depositId) {
-  const dep = db.deposits[depositId];
+  // Se receber o ID como string, busca no banco. Se receber o objeto, usa direto.
+  const dep = typeof depositId === 'object' ? depositId : db.deposits[depositId];
+  
   if (!dep) {
+    console.error('Depósito não encontrado para ID:', depositId);
     fail(404, 'Depósito não encontrado.');
   }
 
@@ -259,13 +262,13 @@ async function createPixCharge(depositId) {
     const response = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
       headers: {
-        'Authorization': 'APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712',
+        'Authorization': 'Bearer SEU_ACCESS_TOKEN_AQUI',
         'Content-Type': 'application/json',
-        'X-Idempotency-Key': `dep-${depositId}-${Date.now()}`
+        'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
       },
       body: JSON.stringify({
         transaction_amount: amountInReals,
-        description: `Depósito ID: ${depositId}`,
+        description: `Depósito ID: ${dep.id}`,
         payment_method_id: 'pix',
         payer: {
           email: 'cliente@exemplo.com'
@@ -276,7 +279,7 @@ async function createPixCharge(depositId) {
     const data = await response.json();
 
     if (!response.ok) {
-      console.error('Erro Mercado Pago:', data);
+      console.error('Erro retornado pela API do Mercado Pago:', JSON.stringify(data));
       fail(500, 'Erro ao gerar o Pix no Mercado Pago.');
     }
 
@@ -288,7 +291,7 @@ async function createPixCharge(depositId) {
     };
 
   } catch (error) {
-    console.error('Erro na requisição do Pix:', error);
+    console.error('Erro interno na requisição do Pix:', error);
     fail(500, 'Erro interno ao conectar com o gateway.');
   }
 }
