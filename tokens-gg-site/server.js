@@ -414,15 +414,22 @@ const routes = {
   'GET /api/wallet': ({ rec }) => walletView(rec),
 
   'POST /api/wallet/deposit': async ({ rec, body }) => {
-    const c = cents(body.amount);
-    if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
-    if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
-    const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
-    const pix = DEMO ? null : await createPixCharge(dep.id);
-    db.deposits[dep.id] = dep;
-    persist();
-    return { id: dep.id, amount: c / 100, demo: DEMO, pix };
-  },
+  const c = cents(body.amount);
+  if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
+  if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
+  
+  // 1. Cria o depósito
+  const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
+
+  // 2. Salva o depósito na memória PRIMEIRO
+  db.deposits[dep.id] = dep;
+  persist();
+
+  // 3. Só depois chama a função do Mercado Pago passando o ID
+  const pix = DEMO ? null : await createPixCharge(dep.id);
+
+  return { id: dep.id, amount: c / 100, demo: DEMO, pix };
+},
   'POST /api/dev/deposit-confirm': ({ rec, body }) => {
     if (!DEMO) fail(404, 'Não encontrado.');
     const dep = db.deposits[String(body.id)];
