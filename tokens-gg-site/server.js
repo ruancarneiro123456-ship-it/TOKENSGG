@@ -248,7 +248,6 @@ function walletView(r) {
 
 // ---------- carteira ----------
 async function createPixCharge(depositId) {
-  // Se receber o ID como string, busca no banco. Se receber o objeto, usa direto.
   const dep = typeof depositId === 'object' ? depositId : db.deposits[depositId];
   
   if (!dep) {
@@ -256,22 +255,22 @@ async function createPixCharge(depositId) {
     fail(404, 'Depósito não encontrado.');
   }
 
-  const amountInReals = dep.cents / 100;
+  const amountInReals = Number((dep.cents / 100).toFixed(2));
 
   try {
     const response = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
       headers: {
-        'Authorization': 'Bearer APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712',
+        'Authorization': 'Bearer TEST-10800dd3-346d-4b32-b96c-cba18da6fd31',
         'Content-Type': 'application/json',
         'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
       },
       body: JSON.stringify({
         transaction_amount: amountInReals,
-        description: `Depósito ID: ${dep.id}`,
+        description: `Deposito ID ${dep.id}`,
         payment_method_id: 'pix',
         payer: {
-          email: 'cliente@exemplo.com'
+          email: 'test_user_123@testuser.com'
         }
       })
     });
