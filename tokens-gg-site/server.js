@@ -261,7 +261,7 @@ async function createPixCharge(depositId) {
     const response = await fetch('https://api.mercadopago.com/v1/payments', {
       method: 'POST',
       headers: {
-        'Authorization': 'Bearer TEST-10800dd3-346d-4b32-b96c-cba18da6fd31',
+        'Authorization': `Bearer ${process.env.MP_ACCESS_TOKEN || 'APP_USR-10800dd3-346d-4b32-b96c-cba18da6fd31'}`,
         'Content-Type': 'application/json',
         'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
       },
