@@ -250,7 +250,50 @@ function walletView(r) {
 async function createPixCharge(/* deposit */) {
   // Integre aqui seu gateway de PIX (Mercado Pago, Asaas, EFI, etc.): crie a cobrança e devolva
   // { copyPaste: '000201...', qr: 'data:image/png;base64,...' }. O saldo só entra no webhook /webhooks/pix.
-  fail(501, 'Depósito por PIX ainda não está configurado.');
+  async function createPixCharge(depositId) {
+  const dep = db.deposits[depositId];
+  if (!dep) {
+    fail(404, 'Depósito não encontrado.');
+  }
+
+  const amountInReals = dep.cents / 100;
+
+  try {
+    const response = await fetch('https://api.mercadopago.com/v1/payments', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712', // Cole seu Access Token do Mercado Pago aqui entre as aspas
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': `dep-${depositId}-${Date.now()}`
+      },
+      body: JSON.stringify({
+        transaction_amount: amountInReals,
+        description: `Depósito ID: ${depositId}`,
+        payment_method_id: 'pix',
+        payer: {
+          email: 'cliente@exemplo.com'
+        }
+      })
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      console.error('Erro Mercado Pago:', data);
+      fail(500, 'Erro ao gerar o Pix no Mercado Pago.');
+    }
+
+    const qrCodeData = data.point_of_interaction.transaction_data;
+
+    return {
+      copyPaste: qrCodeData.qr_code,
+      qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
+    };
+
+  } catch (error) {
+    console.error('Erro na requisição do Pix:', error);
+    fail(500, 'Erro interno ao conectar com o gateway.');
+  }
 }
 function creditDeposit(dep) {
   if (dep.status !== 'pendente') return false;
