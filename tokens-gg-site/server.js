@@ -150,6 +150,7 @@ async function finishAuth(req, res, url) {
     avatar: u.avatar || null,
     exp: Date.now() + SESSION_MS,
   };
+  upsertUser(session);
   setCookie(res, 'tk_session', sign(session), SESSION_MS / 1000);
   redirect(res, '/');
 }
@@ -187,6 +188,399 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+// ---------- armazenamento (arquivo JSON, ok para começar; troque por Postgres/SQLite ao crescer) ----------
+const DEMO = env.DEMO === '1' || (!PROD && env.DEMO !== '0'); // PIX e resultados simulados
+const DATA_DIR = path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const FEE_PCT = 10;
+const BET_FEE_C = 50; // centavos
+const MIN_WD_C = 2000;
+let db = { users: {}, deposits: {}, withdrawals: {} };
+try {
+  db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
+} catch {}
+function persist() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db));
+  fs.renameSync(tmp, DB_FILE);
+}
+class HttpError extends Error {
+  constructor(status, msg) {
+    super(msg);
+    this.status = status;
+  }
+}
+const fail = (status, msg) => {
+  throw new HttpError(status, msg);
+};
+const cents = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) : NaN;
+};
+
+function upsertUser(u) {
+  let r = db.users[u.id];
+  if (!r) {
+    r = db.users[u.id] = { id: u.id, balance: 0, tx: [], holds: {} };
+    if (DEMO) {
+      r.balance = 5000;
+      addTx(r, 'Crédito de demonstração', 5000, 'Concluído');
+    }
+  }
+  r.username = u.username;
+  r.name = u.name;
+  persist();
+  return r;
+}
+function addTx(r, label, amt, st) {
+  r.tx.unshift({ t: Date.now(), label, amt, st: st || 'Concluído' });
+  if (r.tx.length > 300) r.tx.length = 300;
+}
+function walletView(r) {
+  return {
+    balance: r.balance / 100,
+    tx: r.tx.slice(0, 60).map((t) => ({ t: t.t, label: t.label, amt: t.amt / 100, st: t.st })),
+    demo: DEMO,
+    minWithdraw: MIN_WD_C / 100,
+  };
+}
+
+// ---------- carteira ----------
+function createPixCharge(/* deposit */) {
+  // Integre aqui seu gateway de PIX (Mercado Pago, Asaas, EFI, etc.): crie a cobrança e devolva
+  // { copyPaste: '000201...', qr: 'data:image/png;base64,...' }. O saldo só entra no webhook /webhooks/pix.
+  fail(501, 'Depósito por PIX ainda não está configurado.');
+}
+function creditDeposit(dep) {
+  if (dep.status !== 'pendente') return false;
+  const r = db.users[dep.userId];
+  if (!r) return false;
+  dep.status = 'pago';
+  dep.paidAt = Date.now();
+  r.balance += dep.cents;
+  addTx(r, 'Depósito via PIX', dep.cents, 'Concluído');
+  persist();
+  return true;
+}
+function holdFor(r, ref) {
+  const h = r.holds[ref];
+  if (!h) fail(404, 'Depósito da sala não encontrado.');
+  return h;
+}
+function refundHold(r, ref) {
+  const h = holdFor(r, ref);
+  const back = h.stake + BET_FEE_C;
+  r.balance += back;
+  delete r.holds[ref];
+  addTx(r, 'Estorno · sala cancelada', back);
+}
+
+// ---------- grupos (em memória) ----------
+const BOTS = ['Kr4ken', 'NovaBR', 'ZeroLag', 'Pixel_X', 'Vortex', 'Lyra', 'RushB', 'Ghost77', 'Dax', 'TurboFN', 'Sage', 'Mako', 'Quill', 'Nitro'];
+const TYPE_NAMES = ['Mid-game', 'Zone', 'Build'];
+const parties = new Map(); // id -> party
+const partyOf = new Map(); // userId -> partyId
+const epics = new Map(); // userId -> ID da Epic
+const seen = new Map(); // userId -> último acesso
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const newCode = () => Array.from({ length: 6 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join('');
+const nameOf = (id) => (db.users[id] && db.users[id].name) || 'Jogador';
+function noteEpic(id, v) {
+  const e = String(v || '').trim();
+  if (e.length >= 3 && e.length <= 32) epics.set(id, e);
+}
+function tickMatch(p) {
+  const m = p.match;
+  if (m && m.status === 'queue') {
+    m.found = Math.min(m.total, p.members.length + Math.floor((Date.now() - m.t) / 850));
+    if (m.found >= m.total) m.status = 'room';
+  }
+}
+function partyView(userId) {
+  const p = parties.get(partyOf.get(userId));
+  const invites = [];
+  for (const q of parties.values()) {
+    const iv = q.invites[userId];
+    if (iv && Date.now() - iv.t < 10 * 60 * 1000) invites.push({ partyId: q.id, from: nameOf(q.leader) });
+  }
+  if (!p) return { party: null, invites };
+  tickMatch(p);
+  const m = p.match;
+  return {
+    invites,
+    party: {
+      id: p.id,
+      code: p.code,
+      leader: p.leader,
+      members: p.members.map((id) => ({
+        id,
+        name: nameOf(id),
+        epic: epics.get(id) || '',
+        dep: Boolean(m && m.status === 'room' && db.users[id] && db.users[id].holds[m.id]),
+      })),
+      invites: Object.keys(p.invites).map((id) => ({ id, name: nameOf(id) })),
+      match: m && { id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, found: m.found, total: m.total, bots: m.bots },
+    },
+  };
+}
+function leaveParty(userId) {
+  const p = parties.get(partyOf.get(userId));
+  partyOf.delete(userId);
+  if (!p) return;
+  p.members = p.members.filter((id) => id !== userId);
+  if (p.match && p.match.status === 'queue') p.match = null;
+  if (!p.members.length) return void parties.delete(p.id);
+  if (p.leader === userId) p.leader = p.members[0];
+}
+function myParty(userId) {
+  const p = parties.get(partyOf.get(userId));
+  if (!p) fail(404, 'Você não está em um grupo.');
+  return p;
+}
+function leaderParty(userId) {
+  const p = myParty(userId);
+  if (p.leader !== userId) fail(403, 'Só o líder do grupo pode fazer isso.');
+  return p;
+}
+function joinParty(p, userId) {
+  if (partyOf.has(userId)) fail(409, 'Você já está em um grupo. Saia dele antes.');
+  if (p.match) fail(409, 'O grupo está em uma partida.');
+  if (p.members.length >= 4) fail(409, 'O grupo está cheio (máximo 4).');
+  p.members.push(userId);
+  partyOf.set(userId, p.id);
+  delete p.invites[userId];
+}
+function prune(userId) {
+  const p = parties.get(partyOf.get(userId));
+  if (!p || p.match) return;
+  for (const id of p.members.slice()) if (id !== userId && Date.now() - (seen.get(id) || 0) > 120000) leaveParty(id);
+}
+
+const routes = {
+  'GET /api/wallet': ({ rec }) => walletView(rec),
+
+  'POST /api/wallet/deposit': ({ rec, body }) => {
+    const c = cents(body.amount);
+    if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
+    if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
+    const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
+    const pix = DEMO ? null : createPixCharge(dep);
+    db.deposits[dep.id] = dep;
+    persist();
+    return { id: dep.id, amount: c / 100, demo: DEMO, pix };
+  },
+  'POST /api/dev/deposit-confirm': ({ rec, body }) => {
+    if (!DEMO) fail(404, 'Não encontrado.');
+    const dep = db.deposits[String(body.id)];
+    if (!dep || dep.userId !== rec.id) fail(404, 'Depósito não encontrado.');
+    creditDeposit(dep);
+    return walletView(rec);
+  },
+  'POST /api/wallet/withdraw': ({ rec, body }) => {
+    const c = cents(body.amount);
+    const key = String(body.key || '').trim();
+    if (!(c >= MIN_WD_C)) fail(400, 'O saque mínimo é R$ 20,00.');
+    if (c > rec.balance) fail(402, 'Saldo insuficiente.');
+    if (key.length < 5 || key.length > 140) fail(400, 'Chave PIX inválida.');
+    rec.balance -= c;
+    const w = { id: crypto.randomUUID(), userId: rec.id, cents: c, key, status: 'pendente', t: Date.now() };
+    db.withdrawals[w.id] = w;
+    addTx(rec, 'Saque via PIX', -c, 'Em processamento');
+    persist();
+    console.log(`SAQUE pendente ${w.id}: ${rec.username} (${rec.id}) R$ ${(c / 100).toFixed(2)} chave ${key}`);
+    return walletView(rec);
+  },
+
+  'POST /api/match/hold': ({ rec, body }) => {
+    const ref = String(body.ref || '');
+    if (!/^[\w-]{1,40}$/.test(ref)) fail(400, 'Referência inválida.');
+    const mode = Number(body.mode);
+    if (![1, 2, 3, 4].includes(mode)) fail(400, 'Formato inválido.');
+    const stake = cents(body.stake);
+    if (!(stake >= 100 && stake <= 100000)) fail(400, 'Aposta inválida (R$ 1,00 a R$ 1.000,00).');
+    if (rec.holds[ref]) fail(409, 'Você já depositou nesta sala.');
+    if (rec.balance < stake + BET_FEE_C) fail(402, 'Saldo insuficiente.');
+    rec.balance -= stake + BET_FEE_C;
+    rec.holds[ref] = { stake, mode, t: Date.now() };
+    addTx(rec, `Aposta retida · Fortnite ${mode}v${mode}`, -stake, 'Retido');
+    addTx(rec, 'Taxa de depósito', -BET_FEE_C);
+    persist();
+    return walletView(rec);
+  },
+  'POST /api/match/refund': ({ rec, body }) => {
+    refundHold(rec, String(body.ref || ''));
+    persist();
+    return walletView(rec);
+  },
+  'POST /api/match/refund-stale': ({ rec }) => {
+    // Salas ainda vivem no navegador: ao recarregar a página, depósitos retidos voltam para o saldo.
+    const refs = Object.keys(rec.holds);
+    refs.forEach((ref) => refundHold(rec, ref));
+    if (refs.length) persist();
+    return { ...walletView(rec), refunded: refs.length };
+  },
+  'POST /api/match/settle': ({ rec, body }) => {
+    const ref = String(body.ref || '');
+    const h = holdFor(rec, ref);
+    if (body.outcome === 'win') {
+      if (!DEMO) fail(501, 'Resultados reais dependem do matchmaking e da moderação, ainda não implementados.');
+      const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
+      rec.balance += payout;
+      addTx(rec, `Prêmio · Fortnite ${h.mode}v${h.mode}`, payout);
+    } else if (body.outcome !== 'lose') fail(400, 'Resultado inválido.');
+    delete rec.holds[ref];
+    persist();
+    return walletView(rec);
+  },
+
+  'GET /api/party': ({ user }) => {
+    seen.set(user.id, Date.now());
+    prune(user.id);
+    return partyView(user.id);
+  },
+  'POST /api/party/create': ({ user, body }) => {
+    if (partyOf.has(user.id)) fail(409, 'Você já está em um grupo.');
+    noteEpic(user.id, body.epic);
+    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null };
+    parties.set(p.id, p);
+    partyOf.set(user.id, p.id);
+    return partyView(user.id);
+  },
+  'POST /api/party/invite': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    const uname = String(body.username || '').trim().replace(/^@/, '').toLowerCase();
+    if (uname.length < 2) fail(400, 'Informe o usuário do Discord.');
+    const target = Object.values(db.users).find((u) => (u.username || '').toLowerCase() === uname || (u.name || '').toLowerCase() === uname);
+    if (!target) fail(404, 'Jogador não encontrado. Ele precisa ter entrado no TOKENS.GG ao menos uma vez.');
+    if (target.id === user.id) fail(400, 'Você não pode convidar a si mesmo.');
+    if (partyOf.has(target.id)) fail(409, 'Esse jogador já está em um grupo.');
+    if (p.members.length >= 4) fail(409, 'O grupo está cheio (máximo 4).');
+    if (Object.keys(p.invites).length >= 8) fail(429, 'Muitos convites pendentes.');
+    p.invites[target.id] = { t: Date.now() };
+    return partyView(user.id);
+  },
+  'POST /api/party/accept': ({ user, body }) => {
+    const p = parties.get(String(body.partyId));
+    if (!p || !p.invites[user.id]) fail(404, 'Convite não encontrado ou expirado.');
+    noteEpic(user.id, body.epic);
+    joinParty(p, user.id);
+    return partyView(user.id);
+  },
+  'POST /api/party/decline': ({ user, body }) => {
+    const p = parties.get(String(body.partyId));
+    if (p) delete p.invites[user.id];
+    return partyView(user.id);
+  },
+  'POST /api/party/join': ({ user, body }) => {
+    const code = String(body.code || '').trim().toUpperCase();
+    const p = [...parties.values()].find((q) => q.code === code);
+    if (!code || !p) fail(404, 'Código de grupo inválido.');
+    noteEpic(user.id, body.epic);
+    joinParty(p, user.id);
+    return partyView(user.id);
+  },
+  'POST /api/party/leave': ({ user }) => {
+    leaveParty(user.id);
+    return partyView(user.id);
+  },
+  'POST /api/party/kick': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    const id = String(body.userId);
+    if (id === user.id || !p.members.includes(id)) fail(400, 'Jogador inválido.');
+    if (p.match) fail(409, 'O grupo está em uma partida.');
+    leaveParty(id);
+    return partyView(user.id);
+  },
+  'POST /api/party/epic': ({ user, body }) => {
+    noteEpic(user.id, body.epic);
+    return partyView(user.id);
+  },
+  'POST /api/party/queue': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    if (p.match) fail(409, 'O grupo já está em uma fila ou partida.');
+    const mode = Number(body.mode);
+    const stake = Number(body.stake);
+    if (![1, 2, 3, 4].includes(mode) || !TYPE_NAMES.includes(body.type) || !(stake >= 1 && stake <= 1000)) fail(400, 'Configuração inválida.');
+    if (p.members.length > mode) fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
+    const total = mode * 2;
+    const bots = BOTS.slice().sort(() => Math.random() - 0.5).slice(0, total - p.members.length);
+    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total, found: p.members.length, bots, t: Date.now() };
+    return partyView(user.id);
+  },
+  'POST /api/party/queue/cancel': ({ user }) => {
+    const p = leaderParty(user.id);
+    if (p.match && p.match.status === 'queue') p.match = null;
+    return partyView(user.id);
+  },
+  'POST /api/party/match/close': ({ user }) => {
+    leaderParty(user.id).match = null;
+    return partyView(user.id);
+  },
+};
+
+function checkOrigin(req) {
+  const o = req.headers.origin;
+  if (!o) fail(403, 'Origem ausente.');
+  let host;
+  try {
+    host = new URL(o).host;
+  } catch {
+    fail(403, 'Origem inválida.');
+  }
+  const ok = [req.headers.host, req.headers['x-forwarded-host'], new URL(env.DISCORD_REDIRECT_URI).host];
+  if (!ok.includes(host)) fail(403, 'Origem inválida.');
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let n = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      n += c.length;
+      if (n > 20000) {
+        reject(new HttpError(413, 'Corpo grande demais.'));
+        return req.destroy();
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {});
+      } catch {
+        reject(new HttpError(400, 'JSON inválido.'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+async function handleApi(req, res, url) {
+  const user = currentUser(req);
+  if (!user) fail(401, 'não autenticado');
+  let body = {};
+  if (req.method === 'POST') {
+    checkOrigin(req);
+    body = await readBody(req);
+    if (!body || typeof body !== 'object') fail(400, 'Corpo inválido.');
+  }
+  const h = routes[req.method + ' ' + url.pathname];
+  if (!h) fail(404, 'Rota inexistente.');
+  const rec = db.users[user.id] || upsertUser(user);
+  return json(res, 200, h({ user, rec, body }));
+}
+async function handleWebhook(req, res) {
+  // Gateway de PIX avisa aqui que um depósito foi pago. Ajuste a validação ao formato do seu gateway.
+  const secret = env.PIX_WEBHOOK_SECRET;
+  const got = String(req.headers['x-webhook-secret'] || '');
+  const a = Buffer.from(got);
+  const b = Buffer.from(secret || '');
+  if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) fail(401, 'não autorizado');
+  const body = await readBody(req);
+  const dep = db.deposits[String(body.id)];
+  if (!dep) fail(404, 'Depósito não encontrado.');
+  creditDeposit(dep);
+  return json(res, 200, { ok: true });
+}
+
 // ---------- servidor ----------
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -195,7 +589,11 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/auth/discord' && req.method === 'GET') return startAuth(req, res);
     if (url.pathname === '/auth/discord/callback' && req.method === 'GET') return await finishAuth(req, res, url);
+    if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res);
+    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/me') return await handleApi(req, res, url);
     if (url.pathname === '/auth/logout' && req.method === 'POST') {
+      const who = currentUser(req);
+      if (who) leaveParty(who.id);
       setCookie(res, 'tk_session', '', 0);
       res.writeHead(204);
       return res.end();
@@ -208,6 +606,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(405);
     res.end('Método não permitido');
   } catch (e) {
+    if (e instanceof HttpError) return json(res, e.status, { error: e.message });
     console.error('erro:', e.message);
     if (url.pathname.startsWith('/auth/')) return redirect(res, '/?login=erro');
     json(res, 500, { error: 'erro interno' });
