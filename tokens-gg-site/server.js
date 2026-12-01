@@ -684,7 +684,7 @@ async function handleWebhook(req, res) {
         return json(res, 500, { error: "Erro interno" });
     }
 }
-
+const url = new URL(req.url, 'http://' + req.headers.host);
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
       return user ? json(res, 200, { user }) : json(res, 401, { error: 'não autenticado' });
