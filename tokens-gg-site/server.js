@@ -257,37 +257,37 @@ async function createPixCharge(depositId) {
 
   const amountInReals = Number((dep.cents / 100).toFixed(2));
 
-  try {
-    const response = await fetch('https://api.mercadopago.com/v1/payments', {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Bearer APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712',
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
-      },
-      body: JSON.stringify({
-        transaction_amount: amountInReals,
-        description: `Deposito ID ${dep.id}`,
-        payment_method_id: 'pix',
-        payer: {
-          email: 'test_user_123@testuser.com'
-        }
-      })
-    });
+  const response = await fetch('https://api.mercadopago.com/v1/payments', {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Bearer APP_USR-2573006105950528-113018-3b501d37e328d09a90dc8c8100288314-3893777712',
+      'Content-Type': 'application/json',
+      'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
+    },
+    body: JSON.stringify({
+      transaction_amount: amountInReals,
+      description: `Deposito ID ${dep.id}`,
+      payment_method_id: 'pix',
+      payer: {
+        email: 'test_user_123@testuser.com'
+      }
+    })
+  });
 
-    const data = await response.json();
+  const data = await response.json();
 
-    if (!response.ok) {
-      console.error('Erro retornado pela API do Mercado Pago:', JSON.stringify(data));
-      fail(500, 'Erro ao gerar o Pix no Mercado Pago.');
-    }
+  if (!response.ok) {
+    console.error('Erro detalhado do Mercado Pago:', JSON.stringify(data));
+    fail(500, 'Erro ao gerar o Pix real no Mercado Pago.');
+  }
 
-    const qrCodeData = data.point_of_interaction.transaction_data;
+  const qrCodeData = data.point_of_interaction.transaction_data;
 
-    return {
-      copyPaste: qrCodeData.qr_code,
-      qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
-    };
+  return {
+    copyPaste: qrCodeData.qr_code,
+    qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
+  };
+}
 
   } catch (error) {
     console.error('Erro interno na requisição do Pix:', error);
