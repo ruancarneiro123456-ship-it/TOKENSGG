@@ -674,7 +674,6 @@ async function handleWebhook(req, res) {
         const paymentId = body.data?.id || body.id;
 
         if (paymentId) {
-            // Procura nos utilizadores se existe algum depósito pendente associado e credita-o
             for (const userId in db.users) {
                 const user = db.users[userId];
                 if (user.deposits) {
@@ -687,12 +686,7 @@ async function handleWebhook(req, res) {
                             addTx(user, 'Depósito via PIX', dep.cents, 'Concluído');
                             persist();
                             console.log(`Depósito de R$ ${dep.cents / 100} creditado para o usuário ${userId}`);
-                        }
-                    }
-                }
-            }
-        }
-
+                        
         return json(res, 200, { ok: true });
     } catch (err) {
         console.error("Erro no webhook:", err);
