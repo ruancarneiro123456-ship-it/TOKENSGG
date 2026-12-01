@@ -288,6 +288,8 @@ async function createPixCharge(depositId) {
     qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
   };
 
+}
+
 function creditDeposit(dep) {
   if (dep.status !== 'pendente') return false;
   const r = db.users[dep.userId];
