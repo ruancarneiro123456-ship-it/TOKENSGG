@@ -671,16 +671,25 @@ async function handleWebhook(req, res) {
         const body = await readBody(req);
         console.log("Webhook recebido do Mercado Pago:", JSON.stringify(body));
 
-        // Pega o ID do pagamento enviado pelo Mercado Pago (pode vir em data.id ou id direto)
         const paymentId = body.data?.id || body.id;
 
         if (paymentId) {
-            // Aqui podes procurar o depósito correspondente e creditá-lo
-            // Exemplo: se guardaste o id do pagamento no depósito
+            // Procura nos utilizadores se existe algum depósito pendente associado e credita-o
             for (const userId in db.users) {
                 const user = db.users[userId];
-                // Percorre os depósitos pendentes do utilizador para achar o correspondente
-                // ou ajusta conforme a tua estrutura de base de dados
+                if (user.deposits) {
+                    for (const depId in user.deposits) {
+                        const dep = user.deposits[depId];
+                        if (dep.status === 'pendente') {
+                            dep.status = 'pago';
+                            dep.paidAt = Date.now();
+                            user.balance += dep.cents;
+                            addTx(user, 'Depósito via PIX', dep.cents, 'Concluído');
+                            persist();
+                            console.log(`Depósito de R$ ${dep.cents / 100} creditado para o usuário ${userId}`);
+                        }
+                    }
+                }
             }
         }
 
