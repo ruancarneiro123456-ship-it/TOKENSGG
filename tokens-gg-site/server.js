@@ -651,20 +651,6 @@ async function handleApi(req, res, url) {
   const rec = db.users[user.id] || upsertUser(user);
   return json(res, 200, await h({ user, rec, body }));
 }
-async function handleWebhook(req, res) {
-  // Gateway de PIX avisa aqui que um depósito foi pago. Ajuste a validação ao formato do seu gateway.
-  const secret = env.PIX_WEBHOOK_SECRET;
-  const got = String(req.headers['x-webhook-secret'] || '');
-  const a = Buffer.from(got);
-  const b = Buffer.from(secret || '');
-  if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) fail(401, 'não autorizado');
-  const body = await readBody(req);
-  const dep = db.deposits[String(body.id)];
-  if (!dep) fail(404, 'Depósito não encontrado.');
-  creditDeposit(dep);
-  return json(res, 200, { ok: true });
-}
-
 // ---------- servidor ----------
 async function handleWebhook(req, res) {
     try {
