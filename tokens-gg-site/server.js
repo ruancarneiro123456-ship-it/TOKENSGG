@@ -706,11 +706,6 @@ async function handleWebhook(req, res) {
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405);
     res.end('Método não permitido');
-    if (e instanceof HttpError) return json(res, e.status, { error: e.message });
-    console.error('erro:', e.message);
-    if (url.pathname.startsWith('/auth/')) return redirect(res, '/?login=erro');
-    json(res, 500, { error: 'erro interno' });
-  }
-});
+    
 
 server.listen(PORT, () => console.log(`TOKENS.GG em http://localhost:${PORT}`));
