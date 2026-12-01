@@ -698,6 +698,10 @@ async function handleWebhook(req, res) {
         return json(res, 500, { error: "Erro interno" });
     }
 }
+        console.error("Erro no webhook:", err);
+        return json(res, 500, { error: "Erro interno" });
+    }
+}
 
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
