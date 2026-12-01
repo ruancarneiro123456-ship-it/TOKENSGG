@@ -666,22 +666,31 @@ async function handleWebhook(req, res) {
 }
 
 // ---------- servidor ----------
-const server = http.createServer(async (req, res) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'same-origin');
-  const url = new URL(req.url, 'http://localhost');
-  try {
-    if (url.pathname === '/auth/discord' && req.method === 'GET') return startAuth(req, res);
-    if (url.pathname === '/auth/discord/callback' && req.method === 'GET') return await finishAuth(req, res, url);
-    if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res);
-    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/me') return await handleApi(req, res, url);
-    if (url.pathname === '/auth/logout' && req.method === 'POST') {
-      const who = currentUser(req);
-      if (who) leaveParty(who.id);
-      setCookie(res, 'tk_session', '', 0);
-      res.writeHead(204);
-      return res.end();
+async function handleWebhook(req, res) {
+    try {
+        const body = await readBody(req);
+        console.log("Webhook recebido do Mercado Pago:", JSON.stringify(body));
+
+        // Pega o ID do pagamento enviado pelo Mercado Pago (pode vir em data.id ou id direto)
+        const paymentId = body.data?.id || body.id;
+
+        if (paymentId) {
+            // Aqui podes procurar o depósito correspondente e creditá-lo
+            // Exemplo: se guardaste o id do pagamento no depósito
+            for (const userId in db.users) {
+                const user = db.users[userId];
+                // Percorre os depósitos pendentes do utilizador para achar o correspondente
+                // ou ajusta conforme a tua estrutura de base de dados
+            }
+        }
+
+        return json(res, 200, { ok: true });
+    } catch (err) {
+        console.error("Erro no webhook:", err);
+        return json(res, 500, { error: "Erro interno" });
     }
+}
+
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
       return user ? json(res, 200, { user }) : json(res, 401, { error: 'não autenticado' });
