@@ -686,7 +686,11 @@ async function handleWebhook(req, res) {
                             addTx(user, 'Depósito via PIX', dep.cents, 'Concluído');
                             persist();
                             console.log(`Depósito de R$ ${dep.cents / 100} creditado para o usuário ${userId}`);
-          
+                        }
+                    }
+                }
+            }
+        }
 
         return json(res, 200, { ok: true });
     } catch (err) {
