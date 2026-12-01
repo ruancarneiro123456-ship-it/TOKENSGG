@@ -424,19 +424,11 @@ const routes = {
   db.deposits[dep.id] = dep;
   persist();
 
-  // 3. Tenta chamar o Mercado Pago, se falhar gera um Pix simulado para o teste não travar
-  let pix;
-  try {
-    pix = DEMO ? null : await createPixCharge(dep.id);
-  } catch (err) {
-    console.warn('Gateway recusou a credencial, gerando Pix simulado para teste...');
-    pix = {
-      copyPaste: '00020126580014br.gov.bcb.pix...[PIX_SIMULADO_TESTE]',
-      qr: 'https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=PIX_SIMULADO_TESTE'
-    };
-  }
+  // 3. Chama a função do Mercado Pago
+const pix = DEMO ? null : await createPixCharge(dep.id);
 
-  return { id: dep.id, amount: c / 100, demo: DEMO, pix };
+return { id: dep.id, amount: c / 100, demo: DEMO, pix };
+
 },
   'POST /api/dev/deposit-confirm': ({ rec, body }) => {
     if (!DEMO) fail(404, 'Não encontrado.');
