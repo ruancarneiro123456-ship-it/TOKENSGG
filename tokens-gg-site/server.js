@@ -287,13 +287,7 @@ async function createPixCharge(depositId) {
     copyPaste: qrCodeData.qr_code,
     qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
   };
-}
 
-  } catch (error) {
-    console.error('Erro interno na requisição do Pix:', error);
-    fail(500, 'Erro interno ao conectar com o gateway.');
-  }
-}
 function creditDeposit(dep) {
   if (dep.status !== 'pendente') return false;
   const r = db.users[dep.userId];
