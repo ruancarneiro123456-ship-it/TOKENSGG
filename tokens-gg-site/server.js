@@ -363,7 +363,6 @@ function refundHold(r, ref) {
 }
 
 // ---------- grupos (em memória) ----------
-const BOTS = ['Kr4ken', 'NovaBR', 'ZeroLag', 'Pixel_X', 'Vortex', 'Lyra', 'RushB', 'Ghost77', 'Dax', 'TurboFN', 'Sage', 'Mako', 'Quill', 'Nitro'];
 const TYPE_NAMES = ['Mid-game', 'Zone', 'Build'];
 const parties = new Map(); // id -> party
 const partyOf = new Map(); // userId -> partyId
@@ -376,14 +375,91 @@ function noteEpic(id, v) {
   const e = String(v || '').trim();
   if (e.length >= 3 && e.length <= 32) epics.set(id, e);
 }
-function tickMatch(p) {
-  const m = p.match;
-  if (m && m.status === 'queue') {
-    m.found = Math.min(m.total, p.members.length + Math.floor((Date.now() - m.t) / 850));
-    if (m.found >= m.total) m.status = 'room';
+const matches = new Map(); // id -> sala compartilhada entre os grupos que foram pareados
+const DEP_MS = 3 * 60 * 1000; // prazo para todos depositarem; depois a sala é cancelada e estornada
+const qKey = (m) => m.mode + '|' + m.type + '|' + m.stake;
+const hasFunds = (id, stake) => Boolean(db.users[id]) && db.users[id].balance >= Math.round(stake * 100) + BET_FEE_C;
+// blocos que ficam no mesmo lado; grupo "dividido" tem dois blocos, em lados opostos
+function unitsOf(p) {
+  const split = p.play === 'split';
+  const A = p.members.filter((i) => !split || p.teams[i] !== 'B');
+  return split ? [A, p.members.filter((i) => p.teams[i] === 'B')] : [A];
+}
+const sides = (p, flip) => {
+  const u = unitsOf(p);
+  return [(flip ? u[1] : u[0]) || [], (flip ? u[0] : u[1]) || []];
+};
+// procura, na ordem da fila, grupos que completem exatamente os dois times (o mais antigo é obrigatório)
+function build(list, i, cap, a, b, picks) {
+  if (a === cap && b === cap) return picks;
+  if (i >= list.length) return null;
+  for (const flip of [false, true]) {
+    const [toA, toB] = sides(list[i], flip);
+    if (a + toA.length > cap || b + toB.length > cap) continue;
+    const r = build(list, i + 1, cap, a + toA.length, b + toB.length, picks.concat([{ p: list[i], flip }]));
+    if (r) return r;
+  }
+  return i > 0 ? build(list, i + 1, cap, a, b, picks) : null;
+}
+function cancelRoom(m) {
+  m.status = 'cancelled';
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    if (u && u.holds[m.id]) refundHold(u, m.id);
+  }
+  for (const p of parties.values()) if (p.match === m) p.match = null;
+  persist();
+}
+function tickQueue() {
+  const now = Date.now();
+  const waiting = [...parties.values()].filter((p) => p.match && p.match.status === 'queue');
+  for (const p of waiting) if (!p.members.every((id) => hasFunds(id, p.match.stake))) p.match = null; // ficou sem saldo: sai da fila
+  const groups = {};
+  for (const p of waiting) if (p.match) (groups[qKey(p.match)] = groups[qKey(p.match)] || []).push(p);
+  for (const list of Object.values(groups)) {
+    list.sort((x, y) => x.match.t - y.match.t);
+    while (list.length) {
+      const m0 = list[0].match;
+      const picks = build(list, 0, m0.mode, 0, 0, []);
+      if (!picks) {
+        list.shift();
+        continue;
+      }
+      const room = { id: crypto.randomUUID(), status: 'room', mode: m0.mode, type: m0.type, stake: m0.stake, total: m0.mode * 2, players: [], t: now };
+      for (const { p, flip } of picks) {
+        const [toA, toB] = sides(p, flip);
+        toA.forEach((id) => room.players.push({ id, team: 'A' }));
+        toB.forEach((id) => room.players.push({ id, team: 'B' }));
+        p.match = room;
+        list.splice(list.indexOf(p), 1);
+      }
+      matches.set(room.id, room);
+    }
+  }
+  for (const m of [...matches.values()]) {
+    if (m.status === 'room' && now - m.t > DEP_MS && !m.players.every((x) => db.users[x.id] && db.users[x.id].holds[m.id])) cancelRoom(m);
+    if (now - m.t > 6 * 3600 * 1000) matches.delete(m.id);
+  }
+}
+const foundIn = (m) => Math.min(m.total, [...parties.values()].filter((q) => q.match && q.match.status === 'queue' && qKey(q.match) === qKey(m)).reduce((n, q) => n + q.members.length, 0));
+function payWinners(rec, ref, h) {
+  const m = matches.get(ref);
+  const mine = m && m.players.find((x) => x.id === rec.id);
+  if (!mine || m.loser) return;
+  m.loser = mine.team;
+  const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    if (!u || !u.holds[ref]) continue;
+    if (x.team !== mine.team) {
+      u.balance += payout;
+      addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode}`, payout);
+    }
+    delete u.holds[ref];
   }
 }
 function partyView(userId) {
+  tickQueue();
   const p = parties.get(partyOf.get(userId));
   const invites = [];
   for (const q of parties.values()) {
@@ -391,7 +467,6 @@ function partyView(userId) {
     if (iv && Date.now() - iv.t < 10 * 60 * 1000) invites.push({ partyId: q.id, from: nameOf(q.leader) });
   }
   if (!p) return { party: null, invites };
-  tickMatch(p);
   const m = p.match;
   return {
     invites,
@@ -408,7 +483,11 @@ function partyView(userId) {
         dep: Boolean(m && m.status === 'room' && db.users[id] && db.users[id].holds[m.id]),
       })),
       invites: Object.keys(p.invites).map((id) => ({ id, name: nameOf(id) })),
-      match: m && { id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, found: m.found, total: m.total, split: m.split, teams: m.teams, botsBy: m.botsBy },
+      match: m && {
+        id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, total: m.total, loser: m.loser || null,
+        found: m.status === 'queue' ? foundIn(m) : m.total,
+        players: (m.players || []).map((x) => ({ id: x.id, name: nameOf(x.id), team: x.team, epic: epics.get(x.id) || '', dep: Boolean(db.users[x.id] && db.users[x.id].holds[m.id]) })),
+      },
     },
   };
 }
@@ -624,6 +703,9 @@ const routes = {
     if (![1, 2, 3, 4].includes(mode)) fail(400, 'Formato inválido.');
     const stake = cents(body.stake);
     if (!(stake >= 100 && stake <= 100000)) fail(400, 'Aposta inválida (R$ 1,00 a R$ 1.000,00).');
+    const room = matches.get(ref);
+    if (!room || room.status !== 'room' || !room.players.some((x) => x.id === rec.id)) fail(404, 'Sala não encontrada.');
+    if (room.mode !== mode || cents(room.stake) !== stake) fail(400, 'Aposta diferente da sala.');
     if (rec.holds[ref]) fail(409, 'Você já depositou nesta sala.');
     if (rec.balance < stake + BET_FEE_C) fail(402, 'Saldo insuficiente.');
     rec.balance -= stake + BET_FEE_C;
@@ -640,7 +722,7 @@ const routes = {
   },
   'POST /api/match/refund-stale': ({ rec }) => {
     // Salas ainda vivem no navegador: ao recarregar a página, depósitos retidos voltam para o saldo.
-    const refs = Object.keys(rec.holds);
+    const refs = Object.keys(rec.holds).filter((ref) => !matches.has(ref));
     refs.forEach((ref) => refundHold(rec, ref));
     if (refs.length) persist();
     return { ...walletView(rec), refunded: refs.length };
@@ -654,6 +736,7 @@ const routes = {
       rec.balance += payout;
       addTx(rec, `Prêmio · Fortnite ${h.mode}v${h.mode}`, payout);
     } else if (body.outcome !== 'lose') fail(400, 'Resultado inválido.');
+    else payWinners(rec, ref, h);
     delete rec.holds[ref];
     persist();
     return walletView(rec);
@@ -739,11 +822,9 @@ const routes = {
     } else if (p.members.length > mode) {
       fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
     }
-    // vagas que sobram em cada time são preenchidas por adversários/colegas simulados
-    const need = { A: mode - nA, B: mode - nB };
-    const names = BOTS.slice().sort(() => Math.random() - 0.5);
-    const botsBy = { A: names.slice(0, need.A), B: names.slice(need.A, need.A + need.B) };
-    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total: mode * 2, found: p.members.length, split, teams, botsBy, t: Date.now() };
+    const poor = p.members.find((id) => !hasFunds(id, stake));
+    if (poor) fail(402, poor === user.id ? `Saldo insuficiente. Você precisa de R$ ${(stake + BET_FEE_C / 100).toFixed(2).replace('.', ',')} (aposta + taxa de depósito).` : `${nameOf(poor)} não tem saldo para essa aposta.`);
+    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total: mode * 2, t: Date.now() };
     return partyView(user.id);
   },
   'POST /api/party/play': ({ user, body }) => {
