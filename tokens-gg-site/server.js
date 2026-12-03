@@ -5,6 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { pipeline } = require('node:stream/promises');
 
 const env = process.env;
 const missing = ['DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_REDIRECT_URI', 'SESSION_SECRET'].filter((k) => !env[k]);
@@ -200,12 +201,15 @@ const MP_TOKEN = env.MP_ACCESS_TOKEN;
 const MP_BASE = env.MP_API_BASE || 'https://api.mercadopago.com';
 const MP_EMAIL = env.MP_PAYER_EMAIL || 'test_user_123@testuser.com';
 const MP_SECRET = env.MP_WEBHOOK_SECRET; // opcional: "assinatura secreta" dos webhooks
+// Painel admin: IDs do Discord (separados por vírgula) de quem pode abrir /admin.html
+const ADMINS = new Set(String(env.ADMIN_IDS || '').split(',').map((x) => x.trim()).filter(Boolean));
+if (!ADMINS.size) console.error('AVISO: ADMIN_IDS vazio. O painel /admin.html fica desativado.');
 let PUBLIC_ORIGIN = '';
 try {
   PUBLIC_ORIGIN = new URL(env.DISCORD_REDIRECT_URI).origin;
 } catch {}
 if (!DEMO && !MP_TOKEN) console.error('AVISO: MP_ACCESS_TOKEN não definido. Depósitos por PIX vão falhar.');
-let db = { users: {}, deposits: {}, withdrawals: {} };
+let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {} };
 try {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 } catch {}
@@ -243,8 +247,10 @@ function upsertUser(u) {
   persist();
   return r;
 }
-function addTx(r, label, amt, st) {
-  r.tx.unshift({ t: Date.now(), label, amt, st: st || 'Concluído' });
+function addTx(r, label, amt, st, ref) {
+  const x = { t: Date.now(), label, amt, st: st || 'Concluído' };
+  if (ref) x.ref = ref; // liga a linha do extrato ao saque, para o painel atualizar o status dela
+  r.tx.unshift(x);
   if (r.tx.length > 300) r.tx.length = 300;
 }
 function walletView(r) {
@@ -447,7 +453,131 @@ function prune(userId) {
   for (const id of p.members.slice()) if (id !== userId && Date.now() - (seen.get(id) || 0) > 120000) leaveParty(id);
 }
 
+// ---------- painel admin ----------
+function adminOnly(user) {
+  // quem não é admin recebe 404, como se a rota não existisse
+  if (!ADMINS.has(String(user.id))) fail(404, 'Rota inexistente.');
+}
+function userLabel(id) {
+  const u = db.users[id] || {};
+  return { id, name: u.name || '?', username: u.username || '?' };
+}
+function adminWithdrawal(w) {
+  const u = db.users[w.userId];
+  return { id: w.id, t: w.t, amount: w.cents / 100, key: w.key, status: w.status, doneAt: w.doneAt || null, note: w.note || '', user: userLabel(w.userId), balance: u ? u.balance / 100 : 0 };
+}
+function settleWithdrawal(user, body, status) {
+  adminOnly(user);
+  const w = db.withdrawals[String(body.id)];
+  if (!w) fail(404, 'Saque não encontrado.');
+  if (w.status !== 'pendente') fail(409, 'Esse saque já foi processado.');
+  const r = db.users[w.userId];
+  const note = String(body.note || '').trim().slice(0, 200);
+  w.status = status;
+  w.doneAt = Date.now();
+  w.by = user.id;
+  if (note) w.note = note;
+  // linha do extrato do jogador (saques antigos não têm "ref": acha pelo valor)
+  const line = r && (r.tx.find((t) => t.ref === w.id) || r.tx.find((t) => !t.ref && t.label === 'Saque via PIX' && t.amt === -w.cents && t.st === 'Em processamento'));
+  if (status === 'pago') {
+    if (line) line.st = 'Concluído';
+  } else if (r) {
+    r.balance += w.cents;
+    if (line) line.st = 'Recusado';
+    addTx(r, 'Estorno · saque recusado', w.cents, 'Concluído', w.id + ':estorno');
+  }
+  persist();
+  console.log(`SAQUE ${status.toUpperCase()} ${w.id} por admin ${user.id}: R$ ${(w.cents / 100).toFixed(2)} (${w.userId})`);
+  return { ok: true };
+}
+
+// ---------- contestações (provas enviadas pelos jogadores) ----------
+const EVID_DIR = path.join(DATA_DIR, 'evidence');
+const EVID_MAX = 100 * 1024 * 1024; // 100 MB por arquivo
+const EVID_FILES = 5;
+const EVID_TYPES = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+  replay: 'application/octet-stream',
+};
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function adminDispute(d) {
+  return {
+    id: d.id, t: d.t, ref: d.ref, reason: d.reason, desc: d.desc, match: d.match, status: d.status,
+    note: d.note || '', doneAt: d.doneAt || null, user: userLabel(d.userId),
+    files: d.files.map((f) => ({ id: f.id, name: f.name, size: f.size, type: f.type, url: `/api/admin/evidence/${d.id}/${f.id}` })),
+  };
+}
+function adminDisputes() {
+  const all = Object.values(db.disputes);
+  return {
+    open: all.filter((d) => d.status === 'aberta').sort((a, b) => a.t - b.t).map(adminDispute),
+    done: all.filter((d) => d.status !== 'aberta').sort((a, b) => (b.doneAt || b.t) - (a.doneAt || a.t)).slice(0, 30).map(adminDispute),
+  };
+}
+
 const routes = {
+  'GET /api/admin/summary': ({ user }) => {
+    adminOnly(user);
+    const users = Object.values(db.users);
+    const ws = Object.values(db.withdrawals);
+    const deps = Object.values(db.deposits);
+    const total = (arr) => arr.reduce((a, x) => a + x.cents, 0) / 100;
+    const pend = ws.filter((w) => w.status === 'pendente').sort((a, b) => a.t - b.t);
+    return {
+      stats: {
+        pendingCount: pend.length,
+        pendingTotal: total(pend),
+        withdrawnTotal: total(ws.filter((w) => w.status === 'pago')),
+        depositedTotal: total(deps.filter((d) => d.status === 'pago')),
+        playersBalance: users.reduce((a, u) => a + u.balance, 0) / 100,
+        held: users.reduce((a, u) => a + Object.values(u.holds || {}).reduce((x, h) => x + h.stake, 0), 0) / 100,
+        players: users.length,
+        disputesOpen: Object.values(db.disputes).filter((d) => d.status === 'aberta').length,
+      },
+      disputes: adminDisputes(),
+      pending: pend.map(adminWithdrawal),
+      history: ws.filter((w) => w.status !== 'pendente').sort((a, b) => (b.doneAt || b.t) - (a.doneAt || a.t)).slice(0, 100).map(adminWithdrawal),
+      deposits: deps.sort((a, b) => b.t - a.t).slice(0, 50).map((d) => ({ id: d.id, t: d.t, paidAt: d.paidAt || null, amount: d.cents / 100, status: d.status, user: userLabel(d.userId) })),
+    };
+  },
+  'POST /api/admin/withdraw/paid': ({ user, body }) => settleWithdrawal(user, body, 'pago'),
+  'POST /api/admin/withdraw/reject': ({ user, body }) => settleWithdrawal(user, body, 'recusado'),
+  'POST /api/admin/dispute/analyzed': ({ user, body }) => {
+    adminOnly(user);
+    const d = db.disputes[String(body.id)];
+    if (!d) fail(404, 'Contestação não encontrada.');
+    if (d.status !== 'aberta') fail(409, 'Essa contestação já foi analisada.');
+    d.status = 'analisada';
+    d.doneAt = Date.now();
+    d.by = user.id;
+    const note = String(body.note || '').trim().slice(0, 300);
+    if (note) d.note = note;
+    persist();
+    return { ok: true };
+  },
+  'POST /api/dispute/create': ({ user, body }) => {
+    const ref = String(body.ref || '');
+    if (!/^[\w-]{1,40}$/.test(ref)) fail(400, 'Referência inválida.');
+    const desc = String(body.desc || '').trim().slice(0, 800);
+    if (desc.length < 10) fail(400, 'Descreva o que aconteceu em pelo menos 10 caracteres.');
+    const mine = Object.values(db.disputes).filter((x) => x.userId === user.id);
+    if (mine.some((x) => x.ref === ref)) fail(409, 'Você já contestou esta partida.');
+    if (mine.filter((x) => Date.now() - x.t < 24 * 3600 * 1000).length >= 10) fail(429, 'Muitas contestações hoje.');
+    const m = body.match && typeof body.match === 'object' ? body.match : {};
+    const str = (v, n) => String(v == null ? '' : v).slice(0, n);
+    const d = {
+      id: crypto.randomUUID(), userId: user.id, ref, reason: str(body.reason, 120), desc, files: [], status: 'aberta', t: Date.now(),
+      match: {
+        mode: Number(m.mode) || 0, type: str(m.type, 20), stake: Number(m.stake) || 0, claimedBy: str(m.claimedBy, 40),
+        opponents: (Array.isArray(m.opponents) ? m.opponents : []).slice(0, 4).map((x) => str(x, 40)),
+      },
+    };
+    db.disputes[d.id] = d;
+    persist();
+    return { id: d.id };
+  },
+
   'GET /api/wallet': async ({ rec }) => {
     await reconcile(rec);
     return walletView(rec);
@@ -481,7 +611,7 @@ const routes = {
     rec.balance -= c;
     const w = { id: crypto.randomUUID(), userId: rec.id, cents: c, key, status: 'pendente', t: Date.now() };
     db.withdrawals[w.id] = w;
-    addTx(rec, 'Saque via PIX', -c, 'Em processamento');
+    addTx(rec, 'Saque via PIX', -c, 'Em processamento', w.id);
     persist();
     console.log(`SAQUE pendente ${w.id}: ${rec.username} (${rec.id}) R$ ${(c / 100).toFixed(2)} chave ${key}`);
     return walletView(rec);
@@ -724,6 +854,86 @@ async function handleWebhook(req, res, url) {
   return json(res, 200, { ok: true });
 }
 
+// Recebe UM arquivo de prova por requisição (corpo = bytes do arquivo), gravando direto no disco.
+async function handleUpload(req, res, url) {
+  res.setHeader('Connection', 'close');
+  const user = currentUser(req);
+  if (!user) fail(401, 'não autenticado');
+  checkOrigin(req);
+  const d = db.disputes[String(url.searchParams.get('id'))];
+  if (!d || d.userId !== user.id) fail(404, 'Contestação não encontrada.');
+  if (d.files.length >= EVID_FILES) fail(409, `Limite de ${EVID_FILES} arquivos por contestação.`);
+  if (Date.now() - d.t > 30 * 60 * 1000) fail(409, 'O prazo para anexar arquivos terminou.');
+  const name = String(url.searchParams.get('name') || 'arquivo').replace(/[^\w.\- ]/g, '_').slice(0, 80);
+  const ext = path.extname(name).slice(1).toLowerCase();
+  if (!EVID_TYPES[ext]) fail(415, 'Tipo de arquivo não permitido. Envie imagem, vídeo ou .replay.');
+  const len = Number(req.headers['content-length']);
+  if (!Number.isFinite(len) || len <= 0) fail(411, 'Tamanho do arquivo ausente.');
+  if (len > EVID_MAX) fail(413, 'Arquivo grande demais (máximo 100 MB).');
+  fs.mkdirSync(EVID_DIR, { recursive: true });
+  const fid = crypto.randomUUID();
+  const file = path.join(EVID_DIR, fid + '.' + ext);
+  try {
+    await pipeline(req, fs.createWriteStream(file));
+  } catch {
+    try {
+      fs.unlinkSync(file);
+    } catch {}
+    fail(400, 'Envio interrompido. Tente de novo.');
+  }
+  d.files.push({ id: fid, name, ext, size: len, type: EVID_TYPES[ext] });
+  persist();
+  res.removeHeader('Connection');
+  return json(res, 200, { ok: true, files: d.files.length });
+}
+// Entrega uma prova só para administradores (com suporte a "Range" para o vídeo poder avançar).
+function handleEvidence(req, res, url) {
+  const user = currentUser(req);
+  if (!user) fail(401, 'não autenticado');
+  adminOnly(user);
+  const [, , , , did, fid] = url.pathname.split('/');
+  const d = UUID_RE.test(did || '') && db.disputes[did];
+  const f = d && UUID_RE.test(fid || '') && d.files.find((x) => x.id === fid);
+  if (!f) fail(404, 'Arquivo não encontrado.');
+  const file = path.join(EVID_DIR, f.id + '.' + f.ext);
+  let size;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    fail(404, 'Arquivo não encontrado no disco.');
+  }
+  let start = 0;
+  let end = size - 1;
+  let status = 200;
+  const hdr = {
+    'Content-Type': f.type,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-store',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Content-Disposition': `${f.type === 'application/octet-stream' ? 'attachment' : 'inline'}; filename="${f.name.replace(/"/g, '')}"`,
+  };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    if (m[1] === '') start = Math.max(0, size - Number(m[2]));
+    else {
+      start = Number(m[1]);
+      if (m[2] !== '') end = Math.min(end, Number(m[2]));
+    }
+    if (start > end || start >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      return res.end();
+    }
+    status = 206;
+    hdr['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  }
+  hdr['Content-Length'] = end - start + 1;
+  res.writeHead(status, hdr);
+  if (req.method === 'HEAD') return res.end();
+  const rs = fs.createReadStream(file, { start, end });
+  rs.on('error', () => res.destroy());
+  rs.pipe(res);
+}
+
 // ---------- servidor ----------
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -733,6 +943,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/auth/discord' && req.method === 'GET') return startAuth(req, res);
     if (url.pathname === '/auth/discord/callback' && req.method === 'GET') return await finishAuth(req, res, url);
     if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res, url);
+    if (url.pathname === '/api/dispute/upload' && req.method === 'POST') return await handleUpload(req, res, url);
+    if (url.pathname.startsWith('/api/admin/evidence/') && (req.method === 'GET' || req.method === 'HEAD')) return handleEvidence(req, res, url);
     if (url.pathname.startsWith('/api/') && url.pathname !== '/api/me') return await handleApi(req, res, url);
     if (url.pathname === '/auth/logout' && req.method === 'POST') {
       const who = currentUser(req);
@@ -743,7 +955,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
-      return user ? json(res, 200, { user }) : json(res, 401, { error: 'não autenticado' });
+      return user ? json(res, 200, { user: { ...user, admin: ADMINS.has(String(user.id)) } }) : json(res, 401, { error: 'não autenticado' });
     }
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405);
@@ -756,4 +968,5 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = 15 * 60 * 1000; // uploads de vídeo em conexão lenta
 server.listen(PORT, () => console.log(`TOKENS.GG em http://localhost:${PORT}`));
