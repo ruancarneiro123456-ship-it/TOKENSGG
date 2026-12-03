@@ -5,6 +5,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { pipeline } = require('node:stream/promises');
 
 const env = process.env;
 const missing = ['DISCORD_CLIENT_ID', 'DISCORD_CLIENT_SECRET', 'DISCORD_REDIRECT_URI', 'SESSION_SECRET'].filter((k) => !env[k]);
@@ -183,19 +184,32 @@ function serveStatic(req, res, pathname) {
       res.writeHead(404);
       return res.end('Não encontrado');
     }
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
     res.end(req.method === 'HEAD' ? undefined : buf);
   });
 }
 
 // ---------- armazenamento (arquivo JSON, ok para começar; troque por Postgres/SQLite ao crescer) ----------
 const DEMO = env.DEMO === '1' || (!PROD && env.DEMO !== '0'); // PIX e resultados simulados
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = env.DATA_DIR || path.join(__dirname, 'data'); // no Render com Disk: DATA_DIR=/var/data
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const FEE_PCT = 10;
 const BET_FEE_C = 50; // centavos
 const MIN_WD_C = 2000;
-let db = { users: {}, deposits: {}, withdrawals: {} };
+// Mercado Pago: o token fica SÓ nas variáveis de ambiente (Render > Environment), nunca no código.
+const MP_TOKEN = env.MP_ACCESS_TOKEN;
+const MP_BASE = env.MP_API_BASE || 'https://api.mercadopago.com';
+const MP_EMAIL = env.MP_PAYER_EMAIL || 'test_user_123@testuser.com';
+const MP_SECRET = env.MP_WEBHOOK_SECRET; // opcional: "assinatura secreta" dos webhooks
+// Painel admin: IDs do Discord (separados por vírgula) de quem pode abrir /admin.html
+const ADMINS = new Set(String(env.ADMIN_IDS || '').split(',').map((x) => x.trim()).filter(Boolean));
+if (!ADMINS.size) console.error('AVISO: ADMIN_IDS vazio. O painel /admin.html fica desativado.');
+let PUBLIC_ORIGIN = '';
+try {
+  PUBLIC_ORIGIN = new URL(env.DISCORD_REDIRECT_URI).origin;
+} catch {}
+if (!DEMO && !MP_TOKEN) console.error('AVISO: MP_ACCESS_TOKEN não definido. Depósitos por PIX vão falhar.');
+let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {}, matches: {} };
 try {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 } catch {}
@@ -233,8 +247,10 @@ function upsertUser(u) {
   persist();
   return r;
 }
-function addTx(r, label, amt, st) {
-  r.tx.unshift({ t: Date.now(), label, amt, st: st || 'Concluído' });
+function addTx(r, label, amt, st, ref) {
+  const x = { t: Date.now(), label, amt, st: st || 'Concluído' };
+  if (ref) x.ref = ref; // liga a linha do extrato ao saque, para o painel atualizar o status dela
+  r.tx.unshift(x);
   if (r.tx.length > 300) r.tx.length = 300;
 }
 function walletView(r) {
@@ -247,11 +263,81 @@ function walletView(r) {
 }
 
 // ---------- carteira ----------
-function createPixCharge(/* deposit */) {
-  // Integre aqui seu gateway de PIX (Mercado Pago, Asaas, EFI, etc.): crie a cobrança e devolva
-  // { copyPaste: '000201...', qr: 'data:image/png;base64,...' }. O saldo só entra no webhook /webhooks/pix.
-  fail(501, 'Depósito por PIX ainda não está configurado.');
+async function mpFetch(pathname, opts = {}) {
+  if (!MP_TOKEN) fail(503, 'Depósito por PIX não configurado.');
+  const r = await fetch(MP_BASE + pathname, {
+    ...opts,
+    headers: { Authorization: 'Bearer ' + MP_TOKEN, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, data };
 }
+
+// Cria a cobrança PIX no Mercado Pago e devolve o "copia e cola" e o QR Code.
+async function createPixCharge(dep) {
+  const body = {
+    transaction_amount: Number((dep.cents / 100).toFixed(2)),
+    description: 'Deposito TOKENS.GG',
+    payment_method_id: 'pix',
+    external_reference: dep.id, // é assim que o pagamento volta para o depósito certo
+    payer: { email: MP_EMAIL },
+  };
+  if (PUBLIC_ORIGIN.startsWith('https://')) body.notification_url = PUBLIC_ORIGIN + '/webhooks/pix';
+  const r = await mpFetch('/v1/payments', { method: 'POST', headers: { 'X-Idempotency-Key': 'dep-' + dep.id }, body: JSON.stringify(body) });
+  const td = r.data && r.data.point_of_interaction && r.data.point_of_interaction.transaction_data;
+  if (!r.ok || !td || !td.qr_code) {
+    console.error('Erro do Mercado Pago ao criar PIX:', r.status, JSON.stringify(r.data));
+    fail(502, 'Não foi possível gerar o PIX agora. Tente de novo em instantes.');
+  }
+  dep.mpId = String(r.data.id);
+  return { copyPaste: td.qr_code, qr: td.qr_code_base64 ? 'data:image/png;base64,' + td.qr_code_base64 : null };
+}
+
+// Pergunta ao Mercado Pago o que aconteceu com o pagamento e credita só se estiver aprovado.
+// Nunca confia no que chegou no webhook: o status e o valor vêm da API deles.
+async function settlePayment(paymentId) {
+  const id = String(paymentId || '');
+  if (!/^\d{1,20}$/.test(id)) return false;
+  const r = await mpFetch('/v1/payments/' + id);
+  if (!r.ok) return false;
+  const p = r.data;
+  const dep = db.deposits[String(p.external_reference || '')];
+  if (!dep || dep.mpId !== id) return false;
+  if (p.status === 'approved') {
+    if (Math.round(Number(p.transaction_amount) * 100) !== dep.cents) {
+      console.error(`Valor divergente no depósito ${dep.id}: esperado ${dep.cents} centavos, veio ${p.transaction_amount}`);
+      return false;
+    }
+    return creditDeposit(dep);
+  }
+  if (['cancelled', 'rejected', 'expired'].includes(p.status) && dep.status === 'pendente') {
+    dep.status = 'cancelado';
+    persist();
+  }
+  if (['refunded', 'charged_back'].includes(p.status) && dep.status === 'pago') console.error(`ATENÇÃO: depósito ${dep.id} foi ${p.status} no Mercado Pago depois de creditado.`);
+  return false;
+}
+
+// Rede de segurança: se o webhook atrasar ou falhar, o próprio saldo confere os PIX pendentes do jogador.
+const lastCheck = new Map();
+async function reconcile(rec) {
+  if (DEMO || !MP_TOKEN) return;
+  const now = Date.now();
+  if (now - (lastCheck.get(rec.id) || 0) < 4000) return;
+  lastCheck.set(rec.id, now);
+  const pend = Object.values(db.deposits)
+    .filter((d) => d.userId === rec.id && d.status === 'pendente' && d.mpId && now - d.t < 24 * 3600 * 1000)
+    .slice(-5);
+  for (const d of pend) {
+    try {
+      await settlePayment(d.mpId);
+    } catch (e) {
+      console.error('conferência do PIX falhou:', e.message);
+    }
+  }
+}
+
 function creditDeposit(dep) {
   if (dep.status !== 'pendente') return false;
   const r = db.users[dep.userId];
@@ -277,7 +363,6 @@ function refundHold(r, ref) {
 }
 
 // ---------- grupos (em memória) ----------
-const BOTS = ['Kr4ken', 'NovaBR', 'ZeroLag', 'Pixel_X', 'Vortex', 'Lyra', 'RushB', 'Ghost77', 'Dax', 'TurboFN', 'Sage', 'Mako', 'Quill', 'Nitro'];
 const TYPE_NAMES = ['Mid-game', 'Zone', 'Build'];
 const parties = new Map(); // id -> party
 const partyOf = new Map(); // userId -> partyId
@@ -290,14 +375,117 @@ function noteEpic(id, v) {
   const e = String(v || '').trim();
   if (e.length >= 3 && e.length <= 32) epics.set(id, e);
 }
-function tickMatch(p) {
-  const m = p.match;
-  if (m && m.status === 'queue') {
-    m.found = Math.min(m.total, p.members.length + Math.floor((Date.now() - m.t) / 850));
-    if (m.found >= m.total) m.status = 'room';
+const matches = new Map(Object.entries(db.matches)); // id -> sala compartilhada entre os grupos que foram pareados
+const DEP_MS = 3 * 60 * 1000; // prazo para todos depositarem; depois a sala é cancelada e estornada
+const qKey = (m) => m.mode + '|' + m.type + '|' + m.stake;
+const hasFunds = (id, stake) => Boolean(db.users[id]) && db.users[id].balance >= Math.round(stake * 100) + BET_FEE_C;
+// blocos que ficam no mesmo lado; grupo "dividido" tem dois blocos, em lados opostos
+function unitsOf(p) {
+  const split = p.play === 'split';
+  const A = p.members.filter((i) => !split || p.teams[i] !== 'B');
+  return split ? [A, p.members.filter((i) => p.teams[i] === 'B')] : [A];
+}
+const sides = (p, flip) => {
+  const u = unitsOf(p);
+  return [(flip ? u[1] : u[0]) || [], (flip ? u[0] : u[1]) || []];
+};
+// procura, na ordem da fila, grupos que completem exatamente os dois times (o mais antigo é obrigatório)
+function build(list, i, cap, a, b, picks) {
+  if (a === cap && b === cap) return picks;
+  if (i >= list.length) return null;
+  for (const flip of [false, true]) {
+    const [toA, toB] = sides(list[i], flip);
+    if (a + toA.length > cap || b + toB.length > cap) continue;
+    const r = build(list, i + 1, cap, a + toA.length, b + toB.length, picks.concat([{ p: list[i], flip }]));
+    if (r) return r;
+  }
+  return i > 0 ? build(list, i + 1, cap, a, b, picks) : null;
+}
+function cancelRoom(m) {
+  m.status = 'cancelled';
+  m.settled = true;
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    if (u && u.holds[m.id]) refundHold(u, m.id);
+  }
+  for (const p of parties.values()) if (p.match === m) p.match = null;
+  persist();
+}
+function tickQueue() {
+  const now = Date.now();
+  const waiting = [...parties.values()].filter((p) => p.match && p.match.status === 'queue');
+  for (const p of waiting) if (!p.members.every((id) => hasFunds(id, p.match.stake))) p.match = null; // ficou sem saldo: sai da fila
+  const groups = {};
+  for (const p of waiting) if (p.match) (groups[qKey(p.match)] = groups[qKey(p.match)] || []).push(p);
+  for (const list of Object.values(groups)) {
+    list.sort((x, y) => x.match.t - y.match.t);
+    while (list.length) {
+      const m0 = list[0].match;
+      const picks = build(list, 0, m0.mode, 0, 0, []);
+      if (!picks) {
+        list.shift();
+        continue;
+      }
+      const room = { id: crypto.randomUUID(), status: 'room', mode: m0.mode, type: m0.type, stake: m0.stake, total: m0.mode * 2, players: [], t: now };
+      for (const { p, flip } of picks) {
+        const [toA, toB] = sides(p, flip);
+        toA.forEach((id) => room.players.push({ id, team: 'A' }));
+        toB.forEach((id) => room.players.push({ id, team: 'B' }));
+        p.match = room;
+        list.splice(list.indexOf(p), 1);
+      }
+      matches.set(room.id, room);
+      db.matches[room.id] = room;
+      persist();
+    }
+  }
+  for (const m of [...matches.values()]) {
+    if (m.status === 'room' && now - m.t > DEP_MS && !m.players.every((x) => db.users[x.id] && db.users[x.id].holds[m.id])) cancelRoom(m);
+    if (now - m.t > 7 * 24 * 3600 * 1000) {
+      matches.delete(m.id);
+      delete db.matches[m.id];
+    }
+  }
+}
+function resolveMatch(m, winnerTeam) {
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    const h = u && u.holds[m.id];
+    if (!h) continue;
+    if (winnerTeam === null) refundHold(u, m.id);
+    else {
+      if (x.team === winnerTeam) {
+        const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
+        u.balance += payout;
+        addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode} (moderação)`, payout);
+      }
+      delete u.holds[m.id];
+    }
+  }
+  m.settled = true;
+  if (winnerTeam === null) m.status = 'cancelled';
+  else m.loser = winnerTeam === 'A' ? 'B' : 'A';
+}
+const foundIn = (m) => Math.min(m.total, [...parties.values()].filter((q) => q.match && q.match.status === 'queue' && qKey(q.match) === qKey(m)).reduce((n, q) => n + q.members.length, 0));
+function payWinners(rec, ref, h) {
+  const m = matches.get(ref);
+  const mine = m && m.players.find((x) => x.id === rec.id);
+  if (!mine || m.loser) return;
+  m.loser = mine.team;
+  m.settled = true;
+  const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    if (!u || !u.holds[ref]) continue;
+    if (x.team !== mine.team) {
+      u.balance += payout;
+      addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode}`, payout);
+    }
+    delete u.holds[ref];
   }
 }
 function partyView(userId) {
+  tickQueue();
   const p = parties.get(partyOf.get(userId));
   const invites = [];
   for (const q of parties.values()) {
@@ -305,7 +493,6 @@ function partyView(userId) {
     if (iv && Date.now() - iv.t < 10 * 60 * 1000) invites.push({ partyId: q.id, from: nameOf(q.leader) });
   }
   if (!p) return { party: null, invites };
-  tickMatch(p);
   const m = p.match;
   return {
     invites,
@@ -313,14 +500,20 @@ function partyView(userId) {
       id: p.id,
       code: p.code,
       leader: p.leader,
+      play: p.play,
       members: p.members.map((id) => ({
         id,
         name: nameOf(id),
+        team: p.teams[id] || 'A',
         epic: epics.get(id) || '',
         dep: Boolean(m && m.status === 'room' && db.users[id] && db.users[id].holds[m.id]),
       })),
       invites: Object.keys(p.invites).map((id) => ({ id, name: nameOf(id) })),
-      match: m && { id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, found: m.found, total: m.total, bots: m.bots },
+      match: m && {
+        id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, total: m.total, loser: m.loser || null,
+        found: m.status === 'queue' ? foundIn(m) : m.total,
+        players: (m.players || []).map((x) => ({ id: x.id, name: nameOf(x.id), team: x.team, epic: epics.get(x.id) || '', dep: Boolean(db.users[x.id] && db.users[x.id].holds[m.id]) })),
+      },
     },
   };
 }
@@ -329,6 +522,7 @@ function leaveParty(userId) {
   partyOf.delete(userId);
   if (!p) return;
   p.members = p.members.filter((id) => id !== userId);
+  delete p.teams[userId];
   if (p.match && p.match.status === 'queue') p.match = null;
   if (!p.members.length) return void parties.delete(p.id);
   if (p.leader === userId) p.leader = p.members[0];
@@ -347,9 +541,16 @@ function joinParty(p, userId) {
   if (partyOf.has(userId)) fail(409, 'Você já está em um grupo. Saia dele antes.');
   if (p.match) fail(409, 'O grupo está em uma partida.');
   if (p.members.length >= 4) fail(409, 'O grupo está cheio (máximo 4).');
+  assignTeam(p, userId);
   p.members.push(userId);
   partyOf.set(userId, p.id);
   delete p.invites[userId];
+}
+// novo membro entra no time com menos gente (usado quando o grupo joga dividido em dois times)
+function assignTeam(p, id) {
+  const a = p.members.filter((m) => p.teams[m] === 'A').length;
+  const b = p.members.filter((m) => p.teams[m] === 'B').length;
+  p.teams[id] = a <= b ? 'A' : 'B';
 }
 function prune(userId) {
   const p = parties.get(partyOf.get(userId));
@@ -357,15 +558,165 @@ function prune(userId) {
   for (const id of p.members.slice()) if (id !== userId && Date.now() - (seen.get(id) || 0) > 120000) leaveParty(id);
 }
 
-const routes = {
-  'GET /api/wallet': ({ rec }) => walletView(rec),
+// ---------- painel admin ----------
+function adminOnly(user) {
+  // quem não é admin recebe 404, como se a rota não existisse
+  if (!ADMINS.has(String(user.id))) fail(404, 'Rota inexistente.');
+}
+function userLabel(id) {
+  const u = db.users[id] || {};
+  return { id, name: u.name || '?', username: u.username || '?' };
+}
+function adminWithdrawal(w) {
+  const u = db.users[w.userId];
+  return { id: w.id, t: w.t, amount: w.cents / 100, key: w.key, status: w.status, doneAt: w.doneAt || null, note: w.note || '', user: userLabel(w.userId), balance: u ? u.balance / 100 : 0 };
+}
+function settleWithdrawal(user, body, status) {
+  adminOnly(user);
+  const w = db.withdrawals[String(body.id)];
+  if (!w) fail(404, 'Saque não encontrado.');
+  if (w.status !== 'pendente') fail(409, 'Esse saque já foi processado.');
+  const r = db.users[w.userId];
+  const note = String(body.note || '').trim().slice(0, 200);
+  w.status = status;
+  w.doneAt = Date.now();
+  w.by = user.id;
+  if (note) w.note = note;
+  // linha do extrato do jogador (saques antigos não têm "ref": acha pelo valor)
+  const line = r && (r.tx.find((t) => t.ref === w.id) || r.tx.find((t) => !t.ref && t.label === 'Saque via PIX' && t.amt === -w.cents && t.st === 'Em processamento'));
+  if (status === 'pago') {
+    if (line) line.st = 'Concluído';
+  } else if (r) {
+    r.balance += w.cents;
+    if (line) line.st = 'Recusado';
+    addTx(r, 'Estorno · saque recusado', w.cents, 'Concluído', w.id + ':estorno');
+  }
+  persist();
+  console.log(`SAQUE ${status.toUpperCase()} ${w.id} por admin ${user.id}: R$ ${(w.cents / 100).toFixed(2)} (${w.userId})`);
+  return { ok: true };
+}
 
-  'POST /api/wallet/deposit': ({ rec, body }) => {
+// ---------- contestações (provas enviadas pelos jogadores) ----------
+const EVID_DIR = path.join(DATA_DIR, 'evidence');
+const EVID_MAX = 100 * 1024 * 1024; // 100 MB por arquivo
+const EVID_FILES = 5;
+const EVID_TYPES = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', avi: 'video/x-msvideo',
+  replay: 'application/octet-stream',
+};
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function adminDispute(d) {
+  return {
+    id: d.id, t: d.t, ref: d.ref, reason: d.reason, desc: d.desc, match: d.match, status: d.status,
+    note: d.note || '', doneAt: d.doneAt || null, user: userLabel(d.userId),
+    files: d.files.map((f) => ({ id: f.id, name: f.name, size: f.size, type: f.type, url: `/api/admin/evidence/${d.id}/${f.id}` })),
+  };
+}
+function adminDisputes() {
+  const all = Object.values(db.disputes);
+  return {
+    open: all.filter((d) => d.status === 'aberta').sort((a, b) => a.t - b.t).map(adminDispute),
+    done: all.filter((d) => d.status !== 'aberta').sort((a, b) => (b.doneAt || b.t) - (a.doneAt || a.t)).slice(0, 30).map(adminDispute),
+  };
+}
+
+const routes = {
+  'GET /api/admin/summary': ({ user }) => {
+    adminOnly(user);
+    const users = Object.values(db.users);
+    const ws = Object.values(db.withdrawals);
+    const deps = Object.values(db.deposits);
+    const total = (arr) => arr.reduce((a, x) => a + x.cents, 0) / 100;
+    const pend = ws.filter((w) => w.status === 'pendente').sort((a, b) => a.t - b.t);
+    return {
+      stats: {
+        pendingCount: pend.length,
+        pendingTotal: total(pend),
+        withdrawnTotal: total(ws.filter((w) => w.status === 'pago')),
+        depositedTotal: total(deps.filter((d) => d.status === 'pago')),
+        playersBalance: users.reduce((a, u) => a + u.balance, 0) / 100,
+        held: users.reduce((a, u) => a + Object.values(u.holds || {}).reduce((x, h) => x + h.stake, 0), 0) / 100,
+        players: users.length,
+        disputesOpen: Object.values(db.disputes).filter((d) => d.status === 'aberta').length,
+      },
+      disputes: adminDisputes(),
+      pending: pend.map(adminWithdrawal),
+      history: ws.filter((w) => w.status !== 'pendente').sort((a, b) => (b.doneAt || b.t) - (a.doneAt || a.t)).slice(0, 100).map(adminWithdrawal),
+      deposits: deps.sort((a, b) => b.t - a.t).slice(0, 50).map((d) => ({ id: d.id, t: d.t, paidAt: d.paidAt || null, amount: d.cents / 100, status: d.status, user: userLabel(d.userId) })),
+    };
+  },
+  'POST /api/admin/withdraw/paid': ({ user, body }) => settleWithdrawal(user, body, 'pago'),
+  'POST /api/admin/withdraw/reject': ({ user, body }) => settleWithdrawal(user, body, 'recusado'),
+  'POST /api/admin/dispute/analyzed': ({ user, body }) => {
+    adminOnly(user);
+    const d = db.disputes[String(body.id)];
+    if (!d) fail(404, 'Contestação não encontrada.');
+    if (d.status !== 'aberta') fail(409, 'Essa contestação já foi analisada.');
+    d.status = 'analisada';
+    d.doneAt = Date.now();
+    d.by = user.id;
+    const note = String(body.note || '').trim().slice(0, 300);
+    if (note) d.note = note;
+    persist();
+    return { ok: true };
+  },
+  'POST /api/admin/dispute/resolve': ({ user, body }) => {
+    adminOnly(user);
+    const d = db.disputes[String(body.id)];
+    if (!d) fail(404, 'Contestação não encontrada.');
+    if (d.status !== 'aberta') fail(409, 'Essa contestação já foi analisada.');
+    const m = matches.get(d.ref);
+    if (!m) fail(404, 'A sala dessa contestação não existe mais. Use "Marcar como analisada" e acerte o saldo manualmente.');
+    if (m.settled) fail(409, 'A sala já foi liquidada.');
+    const mine = m.players.find((x) => x.id === d.userId);
+    if (!mine) fail(409, 'O autor da contestação não está nessa sala.');
+    const other = mine.team === 'A' ? 'B' : 'A';
+    const winner = { contestant: mine.team, opponent: other, refund: null }[body.decision];
+    if (winner === undefined) fail(400, 'Decisão inválida.');
+    resolveMatch(m, winner);
+    d.status = 'analisada';
+    d.doneAt = Date.now();
+    d.by = user.id;
+    d.note = ({ contestant: 'Decidido a favor de quem contestou. ', opponent: 'Decidido a favor do adversário. ', refund: 'Todos estornados. ' }[body.decision] + String(body.note || '').trim()).slice(0, 300);
+    persist();
+    return { ok: true };
+  },
+  'POST /api/dispute/create': ({ user, body }) => {
+    const ref = String(body.ref || '');
+    if (!/^[\w-]{1,40}$/.test(ref)) fail(400, 'Referência inválida.');
+    const desc = String(body.desc || '').trim().slice(0, 800);
+    if (desc.length < 10) fail(400, 'Descreva o que aconteceu em pelo menos 10 caracteres.');
+    const mine = Object.values(db.disputes).filter((x) => x.userId === user.id);
+    if (mine.some((x) => x.ref === ref)) fail(409, 'Você já contestou esta partida.');
+    if (mine.filter((x) => Date.now() - x.t < 24 * 3600 * 1000).length >= 10) fail(429, 'Muitas contestações hoje.');
+    const m = body.match && typeof body.match === 'object' ? body.match : {};
+    const str = (v, n) => String(v == null ? '' : v).slice(0, n);
+    const d = {
+      id: crypto.randomUUID(), userId: user.id, ref, reason: str(body.reason, 120), desc, files: [], status: 'aberta', t: Date.now(),
+      match: {
+        mode: Number(m.mode) || 0, type: str(m.type, 20), stake: Number(m.stake) || 0, claimedBy: str(m.claimedBy, 40),
+        opponents: (Array.isArray(m.opponents) ? m.opponents : []).slice(0, 4).map((x) => str(x, 40)),
+      },
+    };
+    db.disputes[d.id] = d;
+    persist();
+    return { id: d.id };
+  },
+
+  'GET /api/wallet': async ({ rec }) => {
+    await reconcile(rec);
+    return walletView(rec);
+  },
+
+  'POST /api/wallet/deposit': async ({ rec, body }) => {
     const c = cents(body.amount);
     if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
-    if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
+    const abertos = Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente' && Date.now() - d.t < 24 * 3600 * 1000).length;
+    if (abertos >= 20) fail(429, 'Muitos depósitos pendentes.');
     const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
-    const pix = DEMO ? null : createPixCharge(dep);
+    // cria o PIX primeiro: se o Mercado Pago recusar, nada fica salvo
+    const pix = DEMO ? null : await createPixCharge(dep);
     db.deposits[dep.id] = dep;
     persist();
     return { id: dep.id, amount: c / 100, demo: DEMO, pix };
@@ -386,7 +737,7 @@ const routes = {
     rec.balance -= c;
     const w = { id: crypto.randomUUID(), userId: rec.id, cents: c, key, status: 'pendente', t: Date.now() };
     db.withdrawals[w.id] = w;
-    addTx(rec, 'Saque via PIX', -c, 'Em processamento');
+    addTx(rec, 'Saque via PIX', -c, 'Em processamento', w.id);
     persist();
     console.log(`SAQUE pendente ${w.id}: ${rec.username} (${rec.id}) R$ ${(c / 100).toFixed(2)} chave ${key}`);
     return walletView(rec);
@@ -399,6 +750,9 @@ const routes = {
     if (![1, 2, 3, 4].includes(mode)) fail(400, 'Formato inválido.');
     const stake = cents(body.stake);
     if (!(stake >= 100 && stake <= 100000)) fail(400, 'Aposta inválida (R$ 1,00 a R$ 1.000,00).');
+    const room = matches.get(ref);
+    if (!room || room.status !== 'room' || !room.players.some((x) => x.id === rec.id)) fail(404, 'Sala não encontrada.');
+    if (room.mode !== mode || cents(room.stake) !== stake) fail(400, 'Aposta diferente da sala.');
     if (rec.holds[ref]) fail(409, 'Você já depositou nesta sala.');
     if (rec.balance < stake + BET_FEE_C) fail(402, 'Saldo insuficiente.');
     rec.balance -= stake + BET_FEE_C;
@@ -415,7 +769,7 @@ const routes = {
   },
   'POST /api/match/refund-stale': ({ rec }) => {
     // Salas ainda vivem no navegador: ao recarregar a página, depósitos retidos voltam para o saldo.
-    const refs = Object.keys(rec.holds);
+    const refs = Object.keys(rec.holds).filter((ref) => !matches.has(ref));
     refs.forEach((ref) => refundHold(rec, ref));
     if (refs.length) persist();
     return { ...walletView(rec), refunded: refs.length };
@@ -429,6 +783,7 @@ const routes = {
       rec.balance += payout;
       addTx(rec, `Prêmio · Fortnite ${h.mode}v${h.mode}`, payout);
     } else if (body.outcome !== 'lose') fail(400, 'Resultado inválido.');
+    else payWinners(rec, ref, h);
     delete rec.holds[ref];
     persist();
     return walletView(rec);
@@ -442,7 +797,7 @@ const routes = {
   'POST /api/party/create': ({ user, body }) => {
     if (partyOf.has(user.id)) fail(409, 'Você já está em um grupo.');
     noteEpic(user.id, body.epic);
-    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null };
+    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null, play: 'together', teams: { [user.id]: 'A' } };
     parties.set(p.id, p);
     partyOf.set(user.id, p.id);
     return partyView(user.id);
@@ -502,10 +857,36 @@ const routes = {
     const mode = Number(body.mode);
     const stake = Number(body.stake);
     if (![1, 2, 3, 4].includes(mode) || !TYPE_NAMES.includes(body.type) || !(stake >= 1 && stake <= 1000)) fail(400, 'Configuração inválida.');
-    if (p.members.length > mode) fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
-    const total = mode * 2;
-    const bots = BOTS.slice().sort(() => Math.random() - 0.5).slice(0, total - p.members.length);
-    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total, found: p.members.length, bots, t: Date.now() };
+    const split = p.play === 'split';
+    const teams = {};
+    p.members.forEach((id) => (teams[id] = split ? p.teams[id] || 'A' : 'A'));
+    const nA = p.members.filter((id) => teams[id] === 'A').length;
+    const nB = p.members.length - nA;
+    if (split) {
+      if (p.members.length < 2) fail(409, 'Para dividir o grupo em dois times são necessários ao menos 2 jogadores.');
+      if (!nA || !nB) fail(409, 'Cada time precisa de ao menos 1 jogador do grupo.');
+      if (Math.max(nA, nB) > mode) fail(409, `Um time tem ${Math.max(nA, nB)} jogadores e não cabe em ${mode}v${mode}. Escolha um formato maior ou reorganize os times.`);
+    } else if (p.members.length > mode) {
+      fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
+    }
+    const poor = p.members.find((id) => !hasFunds(id, stake));
+    if (poor) fail(402, poor === user.id ? `Saldo insuficiente. Você precisa de R$ ${(stake + BET_FEE_C / 100).toFixed(2).replace('.', ',')} (aposta + taxa de depósito).` : `${nameOf(poor)} não tem saldo para essa aposta.`);
+    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total: mode * 2, t: Date.now() };
+    return partyView(user.id);
+  },
+  'POST /api/party/play': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    if (!['together', 'split'].includes(body.play)) fail(400, 'Modo inválido.');
+    p.play = body.play;
+    return partyView(user.id);
+  },
+  'POST /api/party/team': ({ user, body }) => {
+    const p = leaderParty(user.id);
+    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    const id = String(body.userId);
+    if (!p.members.includes(id)) fail(400, 'Jogador inválido.');
+    p.teams[id] = p.teams[id] === 'B' ? 'A' : 'B';
     return partyView(user.id);
   },
   'POST /api/party/queue/cancel': ({ user }) => {
@@ -565,20 +946,120 @@ async function handleApi(req, res, url) {
   const h = routes[req.method + ' ' + url.pathname];
   if (!h) fail(404, 'Rota inexistente.');
   const rec = db.users[user.id] || upsertUser(user);
-  return json(res, 200, h({ user, rec, body }));
+  return json(res, 200, await h({ user, rec, body }));
 }
-async function handleWebhook(req, res) {
-  // Gateway de PIX avisa aqui que um depósito foi pago. Ajuste a validação ao formato do seu gateway.
-  const secret = env.PIX_WEBHOOK_SECRET;
-  const got = String(req.headers['x-webhook-secret'] || '');
-  const a = Buffer.from(got);
-  const b = Buffer.from(secret || '');
-  if (!secret || a.length !== b.length || !crypto.timingSafeEqual(a, b)) fail(401, 'não autorizado');
-  const body = await readBody(req);
-  const dep = db.deposits[String(body.id)];
-  if (!dep) fail(404, 'Depósito não encontrado.');
-  creditDeposit(dep);
+// ---------- webhook do Mercado Pago ----------
+function checkMpSignature(req, url, dataId) {
+  const parts = {};
+  String(req.headers['x-signature'] || '').split(',').forEach((s) => {
+    const i = s.indexOf('=');
+    if (i > 0) parts[s.slice(0, i).trim()] = s.slice(i + 1).trim();
+  });
+  if (!parts.ts || !parts.v1) return false;
+  const id = String(url.searchParams.get('data.id') || dataId).toLowerCase();
+  const manifest = `id:${id};request-id:${req.headers['x-request-id'] || ''};ts:${parts.ts};`;
+  const mine = Buffer.from(crypto.createHmac('sha256', MP_SECRET).update(manifest).digest('hex'));
+  const got = Buffer.from(parts.v1);
+  return mine.length === got.length && crypto.timingSafeEqual(mine, got);
+}
+async function handleWebhook(req, res, url) {
+  let body = {};
+  try {
+    body = await readBody(req);
+  } catch {}
+  const q = url.searchParams;
+  const dataId = String((body && body.data && body.data.id) || q.get('data.id') || (q.get('topic') === 'payment' ? q.get('id') : '') || '');
+  if (MP_SECRET && !checkMpSignature(req, url, dataId)) fail(401, 'assinatura inválida');
+  if (dataId) {
+    try {
+      const ok = await settlePayment(dataId);
+      if (ok) console.log(`PIX ${dataId} confirmado e creditado.`);
+    } catch (e) {
+      console.error('erro no webhook:', e.message);
+      return json(res, 500, { error: 'erro interno' }); // o Mercado Pago tenta de novo mais tarde
+    }
+  }
   return json(res, 200, { ok: true });
+}
+
+// Recebe UM arquivo de prova por requisição (corpo = bytes do arquivo), gravando direto no disco.
+async function handleUpload(req, res, url) {
+  res.setHeader('Connection', 'close');
+  const user = currentUser(req);
+  if (!user) fail(401, 'não autenticado');
+  checkOrigin(req);
+  const d = db.disputes[String(url.searchParams.get('id'))];
+  if (!d || d.userId !== user.id) fail(404, 'Contestação não encontrada.');
+  if (d.files.length >= EVID_FILES) fail(409, `Limite de ${EVID_FILES} arquivos por contestação.`);
+  if (Date.now() - d.t > 30 * 60 * 1000) fail(409, 'O prazo para anexar arquivos terminou.');
+  const name = String(url.searchParams.get('name') || 'arquivo').replace(/[^\w.\- ]/g, '_').slice(0, 80);
+  const ext = path.extname(name).slice(1).toLowerCase();
+  if (!EVID_TYPES[ext]) fail(415, 'Tipo de arquivo não permitido. Envie imagem, vídeo ou .replay.');
+  const len = Number(req.headers['content-length']);
+  if (!Number.isFinite(len) || len <= 0) fail(411, 'Tamanho do arquivo ausente.');
+  if (len > EVID_MAX) fail(413, 'Arquivo grande demais (máximo 100 MB).');
+  fs.mkdirSync(EVID_DIR, { recursive: true });
+  const fid = crypto.randomUUID();
+  const file = path.join(EVID_DIR, fid + '.' + ext);
+  try {
+    await pipeline(req, fs.createWriteStream(file));
+  } catch {
+    try {
+      fs.unlinkSync(file);
+    } catch {}
+    fail(400, 'Envio interrompido. Tente de novo.');
+  }
+  d.files.push({ id: fid, name, ext, size: len, type: EVID_TYPES[ext] });
+  persist();
+  res.removeHeader('Connection');
+  return json(res, 200, { ok: true, files: d.files.length });
+}
+// Entrega uma prova só para administradores (com suporte a "Range" para o vídeo poder avançar).
+function handleEvidence(req, res, url) {
+  const user = currentUser(req);
+  if (!user) fail(401, 'não autenticado');
+  adminOnly(user);
+  const [, , , , did, fid] = url.pathname.split('/');
+  const d = UUID_RE.test(did || '') && db.disputes[did];
+  const f = d && UUID_RE.test(fid || '') && d.files.find((x) => x.id === fid);
+  if (!f) fail(404, 'Arquivo não encontrado.');
+  const file = path.join(EVID_DIR, f.id + '.' + f.ext);
+  let size;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    fail(404, 'Arquivo não encontrado no disco.');
+  }
+  let start = 0;
+  let end = size - 1;
+  let status = 200;
+  const hdr = {
+    'Content-Type': f.type,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-store',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Content-Disposition': `${f.type === 'application/octet-stream' ? 'attachment' : 'inline'}; filename="${f.name.replace(/"/g, '')}"`,
+  };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  if (m && (m[1] || m[2])) {
+    if (m[1] === '') start = Math.max(0, size - Number(m[2]));
+    else {
+      start = Number(m[1]);
+      if (m[2] !== '') end = Math.min(end, Number(m[2]));
+    }
+    if (start > end || start >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      return res.end();
+    }
+    status = 206;
+    hdr['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  }
+  hdr['Content-Length'] = end - start + 1;
+  res.writeHead(status, hdr);
+  if (req.method === 'HEAD') return res.end();
+  const rs = fs.createReadStream(file, { start, end });
+  rs.on('error', () => res.destroy());
+  rs.pipe(res);
 }
 
 // ---------- servidor ----------
@@ -589,7 +1070,9 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/auth/discord' && req.method === 'GET') return startAuth(req, res);
     if (url.pathname === '/auth/discord/callback' && req.method === 'GET') return await finishAuth(req, res, url);
-    if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res);
+    if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res, url);
+    if (url.pathname === '/api/dispute/upload' && req.method === 'POST') return await handleUpload(req, res, url);
+    if (url.pathname.startsWith('/api/admin/evidence/') && (req.method === 'GET' || req.method === 'HEAD')) return handleEvidence(req, res, url);
     if (url.pathname.startsWith('/api/') && url.pathname !== '/api/me') return await handleApi(req, res, url);
     if (url.pathname === '/auth/logout' && req.method === 'POST') {
       const who = currentUser(req);
@@ -600,7 +1083,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
-      return user ? json(res, 200, { user }) : json(res, 401, { error: 'não autenticado' });
+      return user ? json(res, 200, { user: { ...user, admin: ADMINS.has(String(user.id)) } }) : json(res, 401, { error: 'não autenticado' });
     }
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405);
@@ -613,4 +1096,5 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.requestTimeout = 15 * 60 * 1000; // uploads de vídeo em conexão lenta
 server.listen(PORT, () => console.log(`TOKENS.GG em http://localhost:${PORT}`));
