@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>TOKENS.GG Admin</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Unbounded:wght@500;600&display=swap">
+<style>
+:root{
+  color-scheme: dark;
+  --bg:#09090a; --surface:#121110; --surface2:#1a1814; --line:#2a2518;
+  --gold:#d4af37; --gold-dim:#8f7625; --gold-hi:#f6dc85;
+  --gold-grad:linear-gradient(135deg,#f6dc85 0%,#d4af37 48%,#9a7a22 100%);
+  --fg:#f3efe4; --muted:#9a9382; --ok:#7fc58a; --bad:#e46b5a;
+  --font-display:'Unbounded',system-ui,sans-serif;
+  --font-body:'Inter',system-ui,sans-serif;
+  --font-mono:'JetBrains Mono',ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 var(--font-body);padding:0 max(16px,env(safe-area-inset-right)) 56px max(16px,env(safe-area-inset-left))}
+[hidden]{display:none!important}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--gold-hi);outline-offset:2px}
+.wrap{max-width:1000px;margin:0 auto}
+header{position:sticky;top:0;z-index:5;background:rgba(9,9,10,.9);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);margin:0 calc(-1*max(16px,env(safe-area-inset-left)));padding:0 max(16px,env(safe-area-inset-left));border-bottom:1px solid var(--line)}
+header .wrap{display:flex;align-items:center;gap:12px;padding-block:14px;flex-wrap:wrap}
+.brand{font-family:var(--font-display);font-weight:600;letter-spacing:.12em;font-size:14px;margin-right:auto}
+.brand b{background:var(--gold-grad);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:600}
+.brand small{font-family:var(--font-mono);font-size:11px;letter-spacing:.2em;color:var(--muted);margin-left:10px;text-transform:uppercase}
+.btn{background:var(--gold-grad);color:#14100a;border:0;padding:10px 16px;font-family:var(--font-display);font-weight:600;font-size:11px;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;text-decoration:none;display:inline-block;text-align:center}
+.btn:hover{filter:brightness(1.1)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.ghost,.btn.danger{background:transparent;border:1px solid var(--gold-dim);color:var(--gold-hi)}
+.btn.ghost:hover{background:rgba(212,175,55,.09);filter:none}
+.btn.danger{color:var(--bad);border-color:#6b2f27}
+.btn.danger:hover{background:rgba(228,107,90,.1);filter:none}
+h1{font-family:var(--font-display);font-size:clamp(20px,4vw,28px);font-weight:600;margin:32px 0 6px}
+h2{font-family:var(--font-display);font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:var(--gold);font-weight:600;margin:34px 0 14px;display:flex;align-items:center;gap:10px}
+h2 .n{font-family:var(--font-mono);color:var(--muted);letter-spacing:.05em}
+.sub{color:var(--muted);margin:0}
+.gate{margin-top:48px;max-width:520px;padding:26px;border:1px solid var(--line);background:var(--surface)}
+.gate p{color:var(--muted)}
+.gate code,.mono{font-family:var(--font-mono)}
+.gate code{color:var(--gold-hi);background:var(--surface2);padding:3px 8px;border:1px solid var(--line);overflow-wrap:anywhere}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);margin-top:22px}
+@media (max-width:760px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.stats div{background:var(--surface);padding:14px 16px;min-width:0}
+.stats small{display:block;font-family:var(--font-mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.stats strong{font-family:var(--font-display);font-weight:600;font-size:17px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stats .hot strong{background:var(--gold-grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.stats em{display:block;font-style:normal;font-size:12px;color:var(--muted)}
+.card{border:1px solid var(--line);background:var(--surface);padding:16px 18px;margin-bottom:10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px 20px;align-items:center}
+@media (max-width:640px){.card{grid-template-columns:minmax(0,1fr)}}
+.card.pend{border-color:var(--gold-dim);background:linear-gradient(90deg,rgba(212,175,55,.07),var(--surface) 60%)}
+.who b{font-weight:600}
+.who span{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.card .who span,.disp .who span{margin-left:8px}
+.amt{font-family:var(--font-display);font-weight:600;font-size:22px;font-variant-numeric:tabular-nums;background:var(--gold-grad);-webkit-background-clip:text;background-clip:text;color:transparent;margin:2px 0}
+.key{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.key code{font-family:var(--font-mono);background:var(--surface2);border:1px solid var(--line);padding:6px 10px;color:var(--gold-hi);overflow-wrap:anywhere;font-size:13px}
+.key .btn{padding:7px 12px}
+.meta{font-size:12.5px;color:var(--muted);margin-top:6px}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px 16px;align-items:center;padding:10px 14px;border:1px solid var(--line);background:var(--surface);margin-bottom:6px;font-size:14px}
+@media (max-width:560px){.row{grid-template-columns:minmax(0,1fr) auto}.row .st{grid-column:1/-1}}
+.row .who span{display:block}
+.row .v{font-variant-numeric:tabular-nums;font-weight:600;text-align:right}
+.tag{font-family:var(--font-mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;white-space:nowrap}
+.tag.pago{color:var(--ok)}.tag.recusado,.tag.cancelado{color:var(--bad)}.tag.pendente{color:var(--gold-hi)}
+.empty{padding:20px;border:1px dashed var(--line);color:var(--muted);text-align:center}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(22px + env(safe-area-inset-bottom));background:var(--gold-grad);color:#14100a;padding:11px 20px;font-weight:600;z-index:20;max-width:calc(100% - 32px)}
+.toast.bad{background:var(--bad);color:#fff}
+.upd{font-size:12px;color:var(--muted);font-family:var(--font-mono)}
+.disp{border:1px solid var(--line);background:var(--surface);padding:16px 18px;margin-bottom:12px}
+.disp.open{border-color:var(--gold-dim);background:linear-gradient(90deg,rgba(212,175,55,.07),var(--surface) 60%)}
+.disp .dh{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.disp .reason{font-family:var(--font-mono);font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--gold-hi);margin:10px 0 6px}
+.disp .desc{margin:0 0 8px;white-space:pre-wrap;overflow-wrap:anywhere}
+.files{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:12px}
+.thumb{display:flex;flex-direction:column;gap:6px;border:1px solid var(--line);background:var(--surface2);padding:8px;min-width:0;text-decoration:none;color:inherit}
+.thumb img,.thumb video{width:100%;height:140px;object-fit:cover;background:#000;display:block}
+.thumb span{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.thumb span a{color:var(--gold-hi)}
+.thumb.file{justify-content:center;min-height:90px}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand">TOKENS<b>.GG</b><small>Admin</small></div>
+  <span class="upd" id="upd"></span>
+  <button class="btn ghost" id="refresh" type="button">Atualizar</button>
+  <a class="btn ghost" href="/">← Voltar ao site</a>
+</div></header>
+
+<main class="wrap">
+  <div class="gate" id="gate" hidden></div>
+
+  <div id="app" hidden>
+    <h1>Painel de administração</h1>
+    <p class="sub">Pague pelo app do seu banco e depois clique em "Marcar como pago". Se não for pagar, clique em "Recusar" e o valor volta para o saldo do jogador.</p>
+
+    <div class="stats" id="stats"></div>
+
+    <h2>Contestações para analisar <span class="n" id="nDisp"></span></h2>
+    <div id="disputes"></div>
+
+    <h2>Saques pendentes <span class="n" id="nPend"></span></h2>
+    <div id="pending"></div>
+
+    <h2>Histórico de saques <span class="n" id="nHist"></span></h2>
+    <div id="history"></div>
+
+    <h2>Contestações analisadas <span class="n" id="nDispDone"></span></h2>
+    <div id="disputesDone"></div>
+
+    <h2>Depósitos recentes <span class="n" id="nDep"></span></h2>
+    <div id="deposits"></div>
+  </div>
+</main>
+<div class="toast" id="toast" hidden></div>
+
+<script>
+(function(){
+var $=function(s){return document.querySelector(s)};
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function fmt(v){return Number(v||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'})}
+function dt(t){return t?new Date(t).toLocaleString('pt-BR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):''}
+var LABEL={pendente:'Pendente',pago:'Pago',recusado:'Recusado',cancelado:'Cancelado'};
+var toastT;
+function toast(m,bad){var t=$('#toast');t.textContent=m;t.className='toast'+(bad?' bad':'');t.hidden=false;clearTimeout(toastT);toastT=setTimeout(function(){t.hidden=true},3000)}
+function api(method,url,body){
+  var o={method:method,credentials:'same-origin'};
+  if(body!==undefined){o.headers={'Content-Type':'application/json'};o.body=JSON.stringify(body)}
+  return fetch(url,o).then(function(r){
+    return r.json().catch(function(){return {}}).then(function(j){
+      if(!r.ok){var e=new Error(j.error||'Erro inesperado.');e.status=r.status;throw e}
+      return j;
+    });
+  });
+}
+function gate(html){$('#app').hidden=true;$('#gate').hidden=false;$('#gate').innerHTML=html}
+var me=null,data=null,busy=false;
+
+function who(u){return '<div class="who"><b>'+esc(u.name)+'</b><span>@'+esc(u.username)+' · ID '+esc(u.id)+'</span></div>'}
+function render(d){
+  data=d;var s=d.stats;
+  $('#gate').hidden=true;$('#app').hidden=false;
+  $('#stats').innerHTML=
+    '<div class="hot"><small>Saques a pagar</small><strong>'+fmt(s.pendingTotal)+'</strong><em>'+s.pendingCount+' pedido(s)</em></div>'+
+    '<div><small>Já pago em saques</small><strong>'+fmt(s.withdrawnTotal)+'</strong></div>'+
+    '<div><small>Depositado (PIX pago)</small><strong>'+fmt(s.depositedTotal)+'</strong></div>'+
+    '<div><small>Saldo dos jogadores</small><strong>'+fmt(s.playersBalance)+'</strong><em>'+fmt(s.held)+' retido em salas · '+s.players+' jogadores</em></div>';
+  $('#nPend').textContent=d.pending.length;$('#nHist').textContent=d.history.length;$('#nDep').textContent=d.deposits.length;
+  $('#pending').innerHTML=d.pending.length?d.pending.map(function(w){
+    return '<div class="card pend"><div>'+who(w.user)+'<div class="amt">'+fmt(w.amount)+'</div>'+
+      '<div class="key"><code>'+esc(w.key)+'</code><button class="btn ghost" type="button" data-act="copy" data-v="'+esc(w.key)+'">Copiar chave</button></div>'+
+      '<div class="meta">Pedido em '+esc(dt(w.t))+' · saldo atual do jogador '+esc(fmt(w.balance))+'</div></div>'+
+      '<div class="acts"><button class="btn" type="button" data-act="pay" data-id="'+esc(w.id)+'">Marcar como pago</button>'+
+      '<button class="btn danger" type="button" data-act="reject" data-id="'+esc(w.id)+'">Recusar</button></div></div>';
+  }).join(''):'<div class="empty">Nenhum saque pendente.</div>';
+  $('#history').innerHTML=d.history.length?d.history.map(function(w){
+    return '<div class="row"><div class="who"><b>'+esc(w.user.name)+'</b><span>'+esc(w.key)+(w.note?' · '+esc(w.note):'')+'</span></div><div class="v">'+esc(fmt(w.amount))+'</div><div class="st"><span class="tag '+esc(w.status)+'">'+esc(LABEL[w.status]||w.status)+'</span> <span class="meta">'+esc(dt(w.doneAt||w.t))+'</span></div></div>';
+  }).join(''):'<div class="empty">Nenhum saque processado ainda.</div>';
+  $('#deposits').innerHTML=d.deposits.length?d.deposits.map(function(x){
+    return '<div class="row"><div class="who"><b>'+esc(x.user.name)+'</b><span>@'+esc(x.user.username)+'</span></div><div class="v">'+esc(fmt(x.amount))+'</div><div class="st"><span class="tag '+esc(x.status)+'">'+esc(LABEL[x.status]||x.status)+'</span> <span class="meta">'+esc(dt(x.paidAt||x.t))+'</span></div></div>';
+  }).join(''):'<div class="empty">Nenhum depósito ainda.</div>';
+  renderDisputes(d.disputes);
+  $('#upd').textContent='Atualizado '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+}
+function fsize(n){return n>=1048576?(n/1048576).toFixed(1)+' MB':Math.max(1,Math.round(n/1024))+' KB'}
+function fileHtml(f){
+  var u=esc(f.url);
+  if(f.type.indexOf('image/')===0)return '<a class="thumb" href="'+u+'" target="_blank" rel="noopener"><img src="'+u+'" alt="'+esc(f.name)+'" loading="lazy"><span>'+esc(f.name)+' · '+fsize(f.size)+'</span></a>';
+  if(f.type.indexOf('video/')===0)return '<div class="thumb"><video src="'+u+'" controls preload="metadata"></video><span>'+esc(f.name)+' · '+fsize(f.size)+' · <a href="'+u+'" target="_blank" rel="noopener">abrir</a></span></div>';
+  return '<div class="thumb file"><a class="btn ghost" href="'+u+'" download="'+esc(f.name)+'">Baixar '+esc(f.name)+'</a><span>'+fsize(f.size)+'</span></div>';
+}
+function dispCard(x,open){
+  var m=x.match||{};
+  var info=[m.mode?('Fortnite '+m.mode+'v'+m.mode):'',m.type||'',m.stake?('aposta '+fmt(m.stake)):''].filter(Boolean).join(' · ');
+  return '<div class="disp'+(open?' open':'')+'"><div class="dh">'+who(x.user)+'<div class="meta">'+esc(dt(x.t))+'</div></div>'+
+    '<div class="reason">'+esc(x.reason)+'</div><p class="desc">'+esc(x.desc)+'</p>'+
+    '<div class="meta">'+(info?esc(info)+' · ':'')+'Sala '+esc(x.ref)+(m.claimedBy?' · declarou vitória: '+esc(m.claimedBy):'')+(m.opponents&&m.opponents.length?' · adversários: '+esc(m.opponents.join(', ')):'')+' · <i>dados informados pelo jogador</i></div>'+
+    (x.files.length?'<div class="files">'+x.files.map(fileHtml).join('')+'</div>':'<div class="meta" style="margin-top:10px">Sem arquivos anexados.</div>')+
+    (open?'<div class="acts" style="margin-top:14px"><button class="btn" type="button" data-act="analyzed" data-id="'+esc(x.id)+'">Marcar como analisada</button></div>'
+         :'<div class="meta" style="margin-top:10px">Analisada em '+esc(dt(x.doneAt))+(x.note?' · '+esc(x.note):'')+'</div>')+'</div>';
+}
+function renderDisputes(ds){
+  ds=ds||{open:[],done:[]};
+  $('#nDisp').textContent=ds.open.length;$('#nDispDone').textContent=ds.done.length;
+  $('#disputes').innerHTML=ds.open.length?ds.open.map(function(x){return dispCard(x,true)}).join(''):'<div class="empty">Nenhuma contestação aberta.</div>';
+  $('#disputesDone').innerHTML=ds.done.length?ds.done.map(function(x){return dispCard(x,false)}).join(''):'<div class="empty">Nenhuma contestação analisada ainda.</div>';
+}
+function analyze(el){
+  var x=data&&data.disputes.open.filter(function(d){return d.id===el.dataset.id})[0];if(!x)return;
+  var note=prompt('Marcar a contestação de '+x.user.name+' como analisada?\n\nAnotação sobre a decisão (opcional):');
+  if(note===null)return;
+  busy=true;el.disabled=true;
+  api('POST','/api/admin/dispute/analyzed',{id:x.id,note:note}).then(function(){toast('Contestação marcada como analisada')})
+    .catch(function(e){toast(e.message,true)})
+    .then(function(){busy=false;return load()});
+}
+function load(){
+  return api('GET','/api/admin/summary').then(render).catch(function(e){
+    if(e.status===401)gate('<h2 style="margin-top:0">Entre primeiro</h2><p>Você precisa estar logado com o Discord.</p><a class="btn" href="/">Ir para o site</a>');
+    else if(e.status===404)gate('<h2 style="margin-top:0">Acesso negado</h2><p>Seu Discord não está na lista de administradores. Para liberar, adicione este ID na variável <code>ADMIN_IDS</code> no Render:</p><p><code>'+esc(me&&me.id||'')+'</code></p>');
+    else toast(e.message,true);
+  });
+}
+function act(a,el){
+  if(a==='copy'){var v=el.dataset.v;try{navigator.clipboard.writeText(v).then(function(){toast('Chave copiada')},function(){toast('Não foi possível copiar',true)})}catch(x){toast('Não foi possível copiar',true)}return}
+  if(busy)return;
+  if(a==='analyzed')return analyze(el);
+  var w=data&&data.pending.filter(function(x){return x.id===el.dataset.id})[0];if(!w)return;
+  var url,body={id:w.id};
+  if(a==='pay'){
+    if(!confirm('Confirma que você JÁ enviou '+fmt(w.amount)+' por PIX para a chave:\n'+w.key+'\n\n(jogador: '+w.user.name+')'))return;
+    url='/api/admin/withdraw/paid';
+  }else{
+    var why=prompt('Recusar o saque de '+fmt(w.amount)+' de '+w.user.name+'?\nO valor volta para o saldo dele.\n\nMotivo (opcional, só você vê):');
+    if(why===null)return;
+    body.note=why;url='/api/admin/withdraw/reject';
+  }
+  busy=true;el.disabled=true;
+  api('POST',url,body).then(function(){toast(a==='pay'?'Marcado como pago':'Saque recusado e valor devolvido')})
+    .catch(function(e){toast(e.message,true)})
+    .then(function(){busy=false;return load()});
+}
+document.addEventListener('click',function(e){var b=e.target.closest('[data-act]');if(b)act(b.dataset.act,b)});
+$('#refresh').addEventListener('click',function(){load().then(function(){toast('Atualizado')})});
+api('GET','/api/me').then(function(j){me=j.user}).catch(function(){}).then(load);
+setInterval(function(){if(!busy&&!document.hidden&&data)load()},20000);
+})();
+</script>
+</body>
+</html>

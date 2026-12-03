@@ -270,6 +270,7 @@ footer a{color:var(--gold-hi)}
     <span class="wordmark">TOKENS<b>.GG</b></span>
   </button>
   <a class="dcLink" href="https://discord.gg/RarjEqmdJs" target="_blank" rel="noopener noreferrer">Discord</a>
+  <a class="dcLink" id="adminLink" href="/admin.html" hidden>Admin</a>
   <div class="wallet" id="wallet" hidden>
     <div class="bal"><small>Saldo</small><strong class="num" id="bal">R$ 0,00</strong></div>
     <button class="btn" id="btnDep">Depositar</button>
@@ -453,6 +454,9 @@ function applyWallet(w){
     $('#protoNote').textContent=w.demo?'Modo demonstração: pagamentos PIX, adversários e resultados das partidas são simulados.':'Adversários e matchmaking ainda são simulados.';
   }
   if(!$('#pHist').hidden)renderHist();
+  // pagou o PIX pela sala: assim que o saldo cobre a aposta, deposita sozinho
+  if(R&&R.autoDep&&R.phase==='deposit'&&!R.holding&&!me().dep&&S.balance>=R.q.stake+BET_FEE-1e-9)act('deposit');
+  else if(R&&R.pix&&R.phase==='deposit'&&!me().dep)renderRoom();
 }
 function loadWallet(){if(REAL&&S.user)api('GET','/api/wallet').then(applyWallet).catch(function(){})}
 
@@ -524,11 +528,12 @@ function openRoom(q,pm){
   var n=q.mode,players=[];
   if(pm){
     doneMatches[pm.id]=true;
-    var fill=pm.bots.slice(),mem=P?P.members:[];
-    mem.forEach(function(m){var mine=!!(S.user&&m.id===S.user.id);players.push({id:m.id,name:mine?(S.epic||m.epic||m.name):(m.epic||m.name),team:'A',me:mine,dep:mine?false:m.dep})});
-    if(!players.some(function(p){return p.me}))players.unshift({id:S.user&&S.user.id,name:S.epic||'Você',team:'A',me:true,dep:false});
-    while(players.length<n)players.push({name:fill.shift()||'Bot',team:'A',dep:false});
-    for(var k=0;k<n;k++)players.push({name:fill.shift()||'Bot',team:'B',dep:false});
+    // "A"/"B" do servidor -> do ponto de vista de quem abre a sala: o seu lado sempre vira "Seu time"
+    var mem=P?P.members:[],myId=S.user&&S.user.id,mySide=(pm.teams&&pm.teams[myId])||'A';
+    var view=function(side){return side===mySide?'A':'B'};
+    mem.forEach(function(m){var mine=m.id===myId;players.push({id:m.id,name:mine?(S.epic||m.epic||m.name):(m.epic||m.name),team:view((pm.teams&&pm.teams[m.id])||'A'),me:mine,dep:mine?false:m.dep})});
+    ['A','B'].forEach(function(side){((pm.botsBy&&pm.botsBy[side])||[]).forEach(function(nm){players.push({name:nm,team:view(side),dep:false})})});
+    players.sort(function(x,y){return x.team===y.team?0:(x.team==='A'?-1:1)});
   }else{
     var names=BOTS.slice().sort(function(){return Math.random()-.5});
     players.push({name:S.epic,team:'A',me:true,dep:false});
@@ -587,9 +592,11 @@ function actionHtml(){
   switch(R.phase){
   case 'deposit':
     if(m.dep)return '<h2>Depósito feito</h2><p>Aguardando os outros jogadores depositarem. A aposta fica retida até o resultado.</p>';
-    var tot=q.stake+BET_FEE,short=S.balance<tot;
+    var tot=q.stake+BET_FEE,short=S.balance<tot-1e-9;
+    if(R.pix&&short)return pixHtml();
+    if(R.pix&&!short)return '<h2>Pagamento confirmado</h2><p class="pulse" style="margin:0">Depositando na sala...</p>';
     return '<h2>Deposite '+fmt(tot)+' para entrar</h2><p>Aposta de '+fmt(q.stake)+' mais taxa de depósito de '+fmt(BET_FEE)+'. A aposta fica retida até a partida terminar. Se a sala for cancelada antes de todos depositarem, você recebe o estorno total.</p>'+
-      (short?'<p class="neg">Saldo insuficiente. Faltam '+fmt(tot-S.balance)+'.</p><button class="btn" data-act="topup">Adicionar saldo</button>':'<button class="btn" data-act="deposit">Depositar '+fmt(tot)+'</button>');
+      (short?'<p class="neg">Saldo insuficiente. Faltam '+fmt(tot-S.balance)+'.</p><div class="btns">'+(REAL?'<button class="btn" data-act="payPix">Pagar '+fmt(needAmt())+' com PIX</button>':'')+'<button class="btn'+(REAL?' ghost':'')+'" data-act="topup">Adicionar saldo</button></div>':'<button class="btn" data-act="deposit">Depositar '+fmt(tot)+'</button>');
   case 'invite':
     return '<h2>Convidem-se no Fortnite</h2><ol><li>Abra o Fortnite e adicione os adversários pelo ID da Epic.</li><li>Um jogador do seu time cria o grupo e convida todos.</li><li>Configurem a partida: <strong>'+esc(q.type)+'</strong>, '+q.mode+'v'+q.mode+'.</li></ol>'+
       '<div class="ids">'+opps.map(function(p){return '<div class="idrow"><code>'+esc(p.name)+'</code><button class="btn ghost" data-act="copy" data-v="'+esc(p.name)+'">Copiar ID</button></div>'}).join('')+'</div>'+
@@ -605,7 +612,7 @@ function actionHtml(){
   case 'contestform':
     return '<h2>Contestar resultado</h2><div class="field"><label class="lbl" for="cReason">Motivo</label><select id="cReason"><option>Suspeita de trapaça (aimbot, wallhack, cheat)</option><option>Uso de bug ou exploit</option><option>Jogador fora do formato combinado</option><option>Resultado declarado incorretamente</option><option>Outro</option></select></div>'+
       '<div class="field"><label class="lbl" for="cDesc">Descreva o que aconteceu</label><textarea id="cDesc" rows="4" maxlength="800" placeholder="Informe horário, round e o que você observou."></textarea></div>'+
-      '<div class="field"><label class="lbl" for="cFile">Provas (prints, vídeo, replay)</label><input type="file" id="cFile" multiple accept="image/*,video/*,.replay"></div><p class="err" id="cErr"></p>'+
+      '<div class="field"><label class="lbl" for="cFile">Provas (prints, vídeo, replay)</label><input type="file" id="cFile" multiple accept="image/*,video/*,.replay"><p class="hint">Até 5 arquivos de até 100 MB cada (imagem, vídeo ou .replay). Prefira trechos curtos.</p></div><p class="err" id="cErr"></p>'+
       '<div class="btns"><button class="btn danger" data-act="sendContest">Enviar contestação</button><button class="btn ghost" data-act="backClaim">Voltar</button></div>';
   case 'dispute':
     return '<h2>Em análise pela moderação</h2><p>'+(R.oppContested?'O adversário contestou sua vitória. ':'Sua contestação foi enviada. ')+'Os valores da sala ficam retidos até a decisão. Mantenha as provas disponíveis'+(R.evidence?' ('+esc(R.evidence)+')':'')+'.</p><p class="hint pulse" style="margin:0">Prazo médio de análise: até 24 horas.</p>';
@@ -616,6 +623,22 @@ function actionHtml(){
     return '<div class="result"><strong>Sala cancelada</strong>Seu depósito foi estornado.</div><button class="btn" data-act="leave">Voltar ao início</button>';
   }
   return '';
+}
+/* valor que falta para cobrir aposta + taxa, em reais (calculado em centavos para não errar arredondamento) */
+function needAmt(){return Math.max(0,Math.round((R.q.stake+BET_FEE)*100)-Math.round(S.balance*100))/100}
+function pixHtml(){
+  var d=R.pix,h='<h2>Pague o PIX para entrar</h2><p>Valor: <strong>'+fmt(d.amount)+'</strong>. Quando o pagamento for confirmado, a aposta de '+fmt(R.q.stake)+' (mais a taxa de '+fmt(BET_FEE)+') é depositada na sala automaticamente.</p>';
+  if(d.pix&&d.pix.qr)h+='<img alt="QR Code PIX" src="'+esc(d.pix.qr)+'" style="display:block;margin:0 auto 12px;max-width:200px;background:#fff;padding:8px">';
+  if(d.pix&&d.pix.copyPaste)h+='<div class="idrow" style="margin-bottom:12px"><code>'+esc(d.pix.copyPaste)+'</code><button class="btn ghost" data-act="copypix" data-v="'+esc(d.pix.copyPaste)+'">Copiar</button></div>';
+  h+='<div class="btns">';
+  if(d.demo)h+='<button class="btn" data-act="simPix">Simular pagamento do PIX</button>';
+  else h+='<span class="hint pulse" style="margin:0;align-self:center">Aguardando pagamento...</span>';
+  return h+'<button class="btn ghost" data-act="cancelPix">Voltar</button></div>';
+}
+var fpT=null;
+function fastPoll(){
+  clearInterval(fpT);
+  fpT=setInterval(function(){if(!R||!R.pix||R.phase!=='deposit'||me().dep){clearInterval(fpT);return}loadWallet()},2500);
 }
 function simHtml(){
   var b='';
@@ -642,16 +665,32 @@ function finish(o){
 }
 function act(a,el){
   if(!R)return;
-  if(a==='deposit'){var q=R.q;var tot=q.stake+BET_FEE;if(S.balance<tot){openModal('dep');return}
+  if(a==='deposit'){var q=R.q;var tot=q.stake+BET_FEE;if(S.balance<tot-1e-9){openModal('dep');return}
     if(REAL){
-      var rid=R.id;
+      if(R.holding)return;
+      var rid=R.id;R.holding=true;
       api('POST','/api/match/hold',{ref:rid,mode:q.mode,type:q.type,stake:q.stake}).then(function(w){
+        if(R&&R.id===rid){R.pix=null;R.autoDep=false}
         applyWallet(w);if(!R||R.id!==rid)return;
         me().dep=true;sys(S.epic+' depositou.');checkDeposits();renderRoom();
-      }).catch(function(e){toast(e.message);if(e.status===402)openModal('dep')});
+      }).catch(function(e){toast(e.message);if(R&&R.id===rid){R.autoDep=false;renderRoom()}if(e.status===402)openModal('dep')})
+        .then(function(){if(R&&R.id===rid)R.holding=false});
       return;
     }
     S.balance-=tot;addTx('Aposta retida · Fortnite '+q.mode+'v'+q.mode,-q.stake,'Retido');addTx('Taxa de depósito',-BET_FEE);me().dep=true;save();renderBal();sys(S.epic+' depositou.');checkDeposits();renderRoom()}
+  else if(a==='payPix'){
+    var need=needAmt(),pid=R.id;if(!(need>0))return;
+    el.disabled=true;
+    api('POST','/api/wallet/deposit',{amount:need}).then(function(d){
+      if(!R||R.id!==pid)return;R.pix=d;R.autoDep=true;renderRoom();fastPoll();
+    }).catch(function(e){el.disabled=false;toast(e.message)});
+  }
+  else if(a==='copypix'){var cv=el.dataset.v;try{navigator.clipboard.writeText(cv).then(function(){toast('Código PIX copiado')},function(){toast('Não foi possível copiar')})}catch(x){toast('Não foi possível copiar')}}
+  else if(a==='simPix'){
+    el.disabled=true;
+    api('POST','/api/dev/deposit-confirm',{id:R.pix.id}).then(applyWallet).catch(function(e){el.disabled=false;toast(e.message)});
+  }
+  else if(a==='cancelPix'){R.pix=null;R.autoDep=false;renderRoom()}
   else if(a==='topup'){$('#depAmt').value=Math.ceil((R.q.stake+BET_FEE-S.balance)*100)/100;openModal('dep')}
   else if(a==='cancel'){var m=me();
     if(REAL){
@@ -670,9 +709,42 @@ function act(a,el){
   else if(a==='backClaim'){R.phase='oppclaim';renderRoom()}
   else if(a==='sendContest'){
     var d=$('#cDesc').value.trim();if(d.length<10){$('#cErr').textContent='Descreva o que aconteceu em pelo menos 10 caracteres.';return}
+    if(REAL){sendContestReal(d);return}
     var f=$('#cFile').files;R.evidence=f&&f.length?f.length+' arquivo(s) anexado(s)':'';
     R.phase='dispute';R.oppContested=false;sys('Contestação enviada à moderação. Valores retidos.');renderRoom()}
   else if(a==='leave'){leaveRoom()}
+}
+/* contestação de verdade: registra no servidor e envia cada prova, um arquivo por vez */
+var EVEXT=/\.(png|jpe?g|gif|webp|mp4|webm|mov|mkv|avi|replay)$/i;
+function sendContestReal(desc){
+  var er=$('#cErr'),btn=document.querySelector('[data-act="sendContest"]'),rid=R.id;
+  var files=Array.prototype.slice.call($('#cFile').files||[]);
+  if(files.length>5){er.textContent='Envie no máximo 5 arquivos.';return}
+  for(var i=0;i<files.length;i++){
+    if(!EVEXT.test(files[i].name)){er.textContent='"'+files[i].name+'" não é imagem, vídeo ou .replay.';return}
+    if(files[i].size>100*1024*1024){er.textContent='"'+files[i].name+'" passa de 100 MB. Envie um trecho menor.';return}
+  }
+  btn.disabled=true;er.textContent='';
+  var opps=R.players.filter(function(p){return p.team==='B'}).map(function(p){return p.name});
+  var first=R.dispId?Promise.resolve({id:R.dispId}):api('POST','/api/dispute/create',{ref:R.id,reason:$('#cReason').value,desc:desc,
+    match:{mode:R.q.mode,type:R.q.type,stake:R.q.stake,claimedBy:opps[0]||'',opponents:opps}});
+  function next(id){
+    var i=R.upDone||0;if(i>=files.length)return Promise.resolve();
+    var f=files[i];er.textContent='Enviando arquivo '+(i+1)+' de '+files.length+'...';
+    return fetch('/api/dispute/upload?id='+encodeURIComponent(id)+'&name='+encodeURIComponent(f.name),{method:'POST',credentials:'same-origin',headers:{'Content-Type':f.type||'application/octet-stream'},body:f})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(j){
+        if(!r.ok)throw new Error(j.error||'Falha no envio.');
+        R.upDone=i+1;return next(id);
+      })});
+  }
+  first.then(function(c){R.dispId=c.id;return next(c.id)}).then(function(){
+    if(!R||R.id!==rid)return;
+    R.evidence=files.length?files.length+' arquivo(s) enviado(s)':'';
+    R.phase='dispute';R.oppContested=false;sys('Contestação enviada à moderação. Valores retidos.');renderRoom();
+  }).catch(function(e){
+    er.textContent=e.message+(R&&R.dispId?' Sua contestação já foi registrada. Clique de novo, com os mesmos arquivos, para retomar o envio.':'');
+    btn.disabled=false;
+  });
 }
 function sim(s){
   if(!R)return;
@@ -726,7 +798,7 @@ $('#dcGo').addEventListener('click',function(){
   S.user={name:n};save();er.textContent='';show('games');toast('Conectado como '+n);
 });
 function renderUser(){
-  $('#wallet').hidden=!S.user;
+  $('#wallet').hidden=!S.user;$('#adminLink').hidden=!(S.user&&S.user.admin);
   $('#userChip').innerHTML=S.user?'<b>'+esc(S.user.name)+'</b>':'';
 }
 function show(v){
@@ -809,6 +881,20 @@ function setParty(v){
   if(key!==partyKey){partyKey=key;renderParty();renderJoinBtn()}
   renderQueue();afterParty();
 }
+/* diz se o grupo cabe no formato escolhido (o servidor valida de novo) */
+function partyIssue(){
+  if(!P)return '';
+  var n=P.members.length,mode=sel.mode;
+  if(P.play==='split'){
+    var a=P.members.filter(function(m){return m.team==='A'}).length,b=n-a;
+    if(n<2)return 'Para dividir o grupo em dois times são necessários ao menos 2 jogadores.';
+    if(!a||!b)return 'Cada time precisa de ao menos 1 jogador do grupo.';
+    if(Math.max(a,b)>mode)return 'Um time tem '+Math.max(a,b)+' jogadores e não cabe em '+mode+'v'+mode+'. Escolha um formato maior ou reorganize os times.';
+    return '';
+  }
+  if(n>mode)return 'O grupo tem '+n+' jogadores juntos no mesmo time. Escolha '+n+'v'+n+' ou maior, ou mude para "Dividido".';
+  return '';
+}
 function partyCall(url,body){
   body=body||{};if(S.epic&&body.epic===undefined)body.epic=S.epic;
   return api('POST',url,body).then(function(v){setParty(v);return v}).catch(function(e){toast(e.message);throw e});
@@ -825,15 +911,22 @@ function renderParty(){
       '<button class="btn block" data-pa="create">Criar grupo</button>'+
       '<div class="inv"><input type="text" id="pCode" maxlength="8" placeholder="Código do grupo" autocomplete="off" aria-label="Código do grupo"><button class="btn ghost" data-pa="join">Entrar</button></div>';
   }else{
-    var lead=P.leader===S.user.id,locked=!!P.match;
+    var lead=P.leader===S.user.id,locked=!!P.match,split=P.play==='split';
+    if(P.members.length>1||split){
+      h+='<div class="field" style="margin-bottom:14px"><span class="lbl" style="display:block;font-family:var(--font-mono);font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);margin-bottom:8px">Como o grupo joga</span>'+
+        '<div class="row"><button class="opt" style="flex:1" data-pa="play" data-v="together" aria-pressed="'+(!split)+'"'+(lead&&!locked?'':' disabled')+'>Juntos<small>Mesmo time, contra outros</small></button>'+
+        '<button class="opt" style="flex:1" data-pa="play" data-v="split" aria-pressed="'+split+'"'+(lead&&!locked?'':' disabled')+'>Dividido<small>Dois times, grupo contra grupo</small></button></div></div>';
+    }
     h+='<div class="ids">'+P.members.map(function(m){
       return '<div class="idrow"><span class="who"><i class="av">'+esc((m.name||'?').charAt(0).toUpperCase())+'</i>'+esc(m.name)+(m.id===S.user.id?' (você)':'')+'</span><span class="btns" style="align-items:center">'+
         (m.id===P.leader?'<span class="tag lead">líder</span>':'')+
+        (split?'<button class="btn ghost" data-pa="team" data-id="'+esc(m.id)+'"'+(lead&&!locked?'':' disabled')+' title="Trocar de time">Time '+esc(m.team)+'</button>':'')+
         (lead&&m.id!==S.user.id&&!locked?'<button class="btn ghost" data-pa="kick" data-id="'+esc(m.id)+'">Remover</button>':'')+'</span></div>'}).join('')+'</div>';
     h+='<div class="idrow" style="margin-bottom:12px"><span>Código: <span class="code">'+esc(P.code)+'</span></span><button class="btn ghost" data-pa="copycode" data-v="'+esc(P.code)+'">Copiar</button></div>';
     if(lead&&!locked&&P.members.length<4)h+='<div class="inv"><input type="text" id="pInv" maxlength="32" placeholder="Usuário do Discord" autocomplete="off" aria-label="Usuário do Discord para convidar"><button class="btn" data-pa="invite">Convidar</button></div>';
     if(P.invites.length)h+='<p class="hint" style="margin:0 0 8px">Convites pendentes: '+P.invites.map(function(i){return esc(i.name)}).join(', ')+'</p>';
-    if(P.members.length>sel.mode)h+='<p class="warn">O grupo tem '+P.members.length+' jogadores. Escolha '+P.members.length+'v'+P.members.length+' ou maior.</p>';
+    var issue=partyIssue();
+    if(issue)h+='<p class="warn">'+esc(issue)+'</p>';
     else if(!lead)h+='<p class="hint" style="margin:0 0 8px">O líder escolhe o formato e entra na fila por todos.</p>';
     h+='<button class="btn ghost block" style="margin-top:10px;padding:12px" data-pa="leave">Sair do grupo</button>';
   }
@@ -852,6 +945,8 @@ $('#partyPanel').addEventListener('click',function(e){
   else if(a==='decline')call=partyCall('/api/party/decline',{partyId:id});
   else if(a==='leave')call=partyCall('/api/party/leave');
   else if(a==='kick')call=partyCall('/api/party/kick',{userId:id});
+  else if(a==='play')call=partyCall('/api/party/play',{play:b.dataset.v});
+  else if(a==='team')call=partyCall('/api/party/team',{userId:id});
   else if(a==='invite'){var u=($('#pInv').value||'').trim();if(u.length<2){toast('Informe o usuário do Discord.');return}
     call=partyCall('/api/party/invite',{username:u}).then(function(){toast('Convite enviado a '+u);var i=document.getElementById('pInv');if(i)i.value=''})}
   if(call)call.catch(function(){});
@@ -905,7 +1000,7 @@ try{
     REAL=true;
     return r.json().then(function(j){return {ok:r.ok,j:j}});
   }).then(function(x){
-    S.user=(x.ok&&x.j&&x.j.user)?{name:x.j.user.name,id:x.j.user.id}:null;
+    S.user=(x.ok&&x.j&&x.j.user)?{name:x.j.user.name,id:x.j.user.id,admin:!!x.j.user.admin}:null;
     save();applyAuthUi();
     if(!R&&!Q)show(S.user?'games':'login');
     var m=/[?&]login=(\w+)/.exec(location.search);
