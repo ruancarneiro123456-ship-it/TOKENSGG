@@ -184,7 +184,7 @@ function serveStatic(req, res, pathname) {
       res.writeHead(404);
       return res.end('Não encontrado');
     }
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
     res.end(req.method === 'HEAD' ? undefined : buf);
   });
 }
@@ -209,7 +209,7 @@ try {
   PUBLIC_ORIGIN = new URL(env.DISCORD_REDIRECT_URI).origin;
 } catch {}
 if (!DEMO && !MP_TOKEN) console.error('AVISO: MP_ACCESS_TOKEN não definido. Depósitos por PIX vão falhar.');
-let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {} };
+let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {}, matches: {} };
 try {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 } catch {}
@@ -375,7 +375,7 @@ function noteEpic(id, v) {
   const e = String(v || '').trim();
   if (e.length >= 3 && e.length <= 32) epics.set(id, e);
 }
-const matches = new Map(); // id -> sala compartilhada entre os grupos que foram pareados
+const matches = new Map(Object.entries(db.matches)); // id -> sala compartilhada entre os grupos que foram pareados
 const DEP_MS = 3 * 60 * 1000; // prazo para todos depositarem; depois a sala é cancelada e estornada
 const qKey = (m) => m.mode + '|' + m.type + '|' + m.stake;
 const hasFunds = (id, stake) => Boolean(db.users[id]) && db.users[id].balance >= Math.round(stake * 100) + BET_FEE_C;
@@ -403,6 +403,7 @@ function build(list, i, cap, a, b, picks) {
 }
 function cancelRoom(m) {
   m.status = 'cancelled';
+  m.settled = true;
   for (const x of m.players) {
     const u = db.users[x.id];
     if (u && u.holds[m.id]) refundHold(u, m.id);
@@ -434,12 +435,36 @@ function tickQueue() {
         list.splice(list.indexOf(p), 1);
       }
       matches.set(room.id, room);
+      db.matches[room.id] = room;
+      persist();
     }
   }
   for (const m of [...matches.values()]) {
     if (m.status === 'room' && now - m.t > DEP_MS && !m.players.every((x) => db.users[x.id] && db.users[x.id].holds[m.id])) cancelRoom(m);
-    if (now - m.t > 6 * 3600 * 1000) matches.delete(m.id);
+    if (now - m.t > 7 * 24 * 3600 * 1000) {
+      matches.delete(m.id);
+      delete db.matches[m.id];
+    }
   }
+}
+function resolveMatch(m, winnerTeam) {
+  for (const x of m.players) {
+    const u = db.users[x.id];
+    const h = u && u.holds[m.id];
+    if (!h) continue;
+    if (winnerTeam === null) refundHold(u, m.id);
+    else {
+      if (x.team === winnerTeam) {
+        const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
+        u.balance += payout;
+        addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode} (moderação)`, payout);
+      }
+      delete u.holds[m.id];
+    }
+  }
+  m.settled = true;
+  if (winnerTeam === null) m.status = 'cancelled';
+  else m.loser = winnerTeam === 'A' ? 'B' : 'A';
 }
 const foundIn = (m) => Math.min(m.total, [...parties.values()].filter((q) => q.match && q.match.status === 'queue' && qKey(q.match) === qKey(m)).reduce((n, q) => n + q.members.length, 0));
 function payWinners(rec, ref, h) {
@@ -447,6 +472,7 @@ function payWinners(rec, ref, h) {
   const mine = m && m.players.find((x) => x.id === rec.id);
   if (!mine || m.loser) return;
   m.loser = mine.team;
+  m.settled = true;
   const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
   for (const x of m.players) {
     const u = db.users[x.id];
@@ -632,6 +658,27 @@ const routes = {
     d.by = user.id;
     const note = String(body.note || '').trim().slice(0, 300);
     if (note) d.note = note;
+    persist();
+    return { ok: true };
+  },
+  'POST /api/admin/dispute/resolve': ({ user, body }) => {
+    adminOnly(user);
+    const d = db.disputes[String(body.id)];
+    if (!d) fail(404, 'Contestação não encontrada.');
+    if (d.status !== 'aberta') fail(409, 'Essa contestação já foi analisada.');
+    const m = matches.get(d.ref);
+    if (!m) fail(404, 'A sala dessa contestação não existe mais. Use "Marcar como analisada" e acerte o saldo manualmente.');
+    if (m.settled) fail(409, 'A sala já foi liquidada.');
+    const mine = m.players.find((x) => x.id === d.userId);
+    if (!mine) fail(409, 'O autor da contestação não está nessa sala.');
+    const other = mine.team === 'A' ? 'B' : 'A';
+    const winner = { contestant: mine.team, opponent: other, refund: null }[body.decision];
+    if (winner === undefined) fail(400, 'Decisão inválida.');
+    resolveMatch(m, winner);
+    d.status = 'analisada';
+    d.doneAt = Date.now();
+    d.by = user.id;
+    d.note = ({ contestant: 'Decidido a favor de quem contestou. ', opponent: 'Decidido a favor do adversário. ', refund: 'Todos estornados. ' }[body.decision] + String(body.note || '').trim()).slice(0, 300);
     persist();
     return { ok: true };
   },

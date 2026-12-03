@@ -99,7 +99,7 @@ h2 .n{font-family:var(--font-mono);color:var(--muted);letter-spacing:.05em}
 
   <div id="app" hidden>
     <h1>Painel de administração</h1>
-    <p class="sub">Pague pelo app do seu banco e depois clique em "Marcar como pago". Se não for pagar, clique em "Recusar" e o valor volta para o saldo do jogador.</p>
+    <p class="sub">Pague pelo app do seu banco e depois clique em "Marcar como pago". Se não for pagar, clique em "Recusar" e o valor volta para o saldo do jogador. Nas contestações, escolha quem ganha e o saldo é acertado na hora.</p>
 
     <div class="stats" id="stats"></div>
 
@@ -183,7 +183,7 @@ function dispCard(x,open){
     '<div class="reason">'+esc(x.reason)+'</div><p class="desc">'+esc(x.desc)+'</p>'+
     '<div class="meta">'+(info?esc(info)+' · ':'')+'Sala '+esc(x.ref)+(m.claimedBy?' · declarou vitória: '+esc(m.claimedBy):'')+(m.opponents&&m.opponents.length?' · adversários: '+esc(m.opponents.join(', ')):'')+' · <i>dados informados pelo jogador</i></div>'+
     (x.files.length?'<div class="files">'+x.files.map(fileHtml).join('')+'</div>':'<div class="meta" style="margin-top:10px">Sem arquivos anexados.</div>')+
-    (open?'<div class="acts" style="margin-top:14px"><button class="btn" type="button" data-act="analyzed" data-id="'+esc(x.id)+'">Marcar como analisada</button></div>'
+    (open?'<div class="acts" style="margin-top:14px"><button class="btn" type="button" data-act="dcontestant" data-id="'+esc(x.id)+'">Favor de '+esc(x.user.name)+'</button><button class="btn" type="button" data-act="dopponent" data-id="'+esc(x.id)+'">Favor do adversário</button><button class="btn ghost" type="button" data-act="drefund" data-id="'+esc(x.id)+'">Estornar todos</button><button class="btn ghost" type="button" data-act="analyzed" data-id="'+esc(x.id)+'">Só marcar como analisada</button></div>'
          :'<div class="meta" style="margin-top:10px">Analisada em '+esc(dt(x.doneAt))+(x.note?' · '+esc(x.note):'')+'</div>')+'</div>';
 }
 function renderDisputes(ds){
@@ -201,6 +201,16 @@ function analyze(el){
     .catch(function(e){toast(e.message,true)})
     .then(function(){busy=false;return load()});
 }
+function resolve(el,decision){
+  var x=data&&data.disputes.open.filter(function(d){return d.id===el.dataset.id})[0];if(!x)return;
+  var txt={contestant:'dar a vitória a '+x.user.name+' (o prêmio é pago ao time dele)',opponent:'dar a vitória ao ADVERSÁRIO de '+x.user.name,refund:'ESTORNAR aposta e taxa de todos os jogadores da sala'}[decision];
+  var note=prompt('Confirma: '+txt+'?\n\nAnotação (opcional):');
+  if(note===null)return;
+  busy=true;el.disabled=true;
+  api('POST','/api/admin/dispute/resolve',{id:x.id,decision:decision,note:note}).then(function(){toast('Contestação resolvida e saldos acertados')})
+    .catch(function(e){toast(e.message,true)})
+    .then(function(){busy=false;return load()});
+}
 function load(){
   return api('GET','/api/admin/summary').then(render).catch(function(e){
     if(e.status===401)gate('<h2 style="margin-top:0">Entre primeiro</h2><p>Você precisa estar logado com o Discord.</p><a class="btn" href="/">Ir para o site</a>');
@@ -212,6 +222,9 @@ function act(a,el){
   if(a==='copy'){var v=el.dataset.v;try{navigator.clipboard.writeText(v).then(function(){toast('Chave copiada')},function(){toast('Não foi possível copiar',true)})}catch(x){toast('Não foi possível copiar',true)}return}
   if(busy)return;
   if(a==='analyzed')return analyze(el);
+  if(a==='dcontestant')return resolve(el,'contestant');
+  if(a==='dopponent')return resolve(el,'opponent');
+  if(a==='drefund')return resolve(el,'refund');
   var w=data&&data.pending.filter(function(x){return x.id===el.dataset.id})[0];if(!w)return;
   var url,body={id:w.id};
   if(a==='pay'){

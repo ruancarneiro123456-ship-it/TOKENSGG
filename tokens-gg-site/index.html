@@ -372,7 +372,7 @@ footer a{color:var(--gold-hi)}
 <footer>
   <p><b>+18.</b> Jogue com responsabilidade e aposte somente o que pode perder. Taxa da plataforma: <span id="feeTxt">10%</span> sobre o pote, mais R$ 0,50 por depósito de aposta. TOKENS.GG não é afiliado à Epic Games. Fortnite é marca da Epic Games.</p>
   <p>Comunidade e suporte: <a href="https://discord.gg/RarjEqmdJs" target="_blank" rel="noopener noreferrer">discord.gg/RarjEqmdJs</a></p>
-  <p id="protoNote">Protótipo: login com Discord, saldo, depósitos, saques e adversários são simulados. Nenhum pagamento real é processado.</p>
+  <p id="protoNote"></p>
 </footer>
 </main>
 
@@ -415,7 +415,7 @@ var TYPES=[
  {n:'Zone',d:'Zone wars: combate dentro do círculo final.'},
  {n:'Build',d:'Build fight: construção e edição liberadas.'}];
 var STAKES=[2,5,10,20,50,100];
-var S={balance:50,epic:'',tx:[{t:Date.now(),label:'Crédito de demonstração',amt:50,st:'Concluído'}]};
+var S={balance:0,epic:'',tx:[]};
 try{var raw=localStorage.getItem(KEY);if(raw){var p=JSON.parse(raw);if(p&&typeof p.balance==='number')S=p}}catch(e){}
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
 var sel={mode:1,type:'Mid-game',stake:10};
@@ -942,6 +942,7 @@ function afterParty(){
     openRoom({mode:m.mode,type:m.type,stake:m.stake,total:m.total},m);
     return;
   }
+  if(R&&R.pm&&m&&m.id===R.pm&&m.status==='cancelled'&&R.phase!=='done'){R.phase='done';R.outcome='refund';loadWallet();renderRoom();return}
   if(R&&R.pm&&m&&m.id===R.pm&&m.loser&&R.phase!=='done'){
     var mm=(m.players||[]).filter(function(x){return x.id===S.user.id})[0];
     R.phase='done';R.outcome=mm&&mm.team===m.loser?'lose':'win';loadWallet();renderRoom();return;
