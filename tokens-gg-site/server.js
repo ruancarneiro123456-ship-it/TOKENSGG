@@ -195,6 +195,16 @@ const DB_FILE = path.join(DATA_DIR, 'db.json');
 const FEE_PCT = 10;
 const BET_FEE_C = 50; // centavos
 const MIN_WD_C = 2000;
+// Mercado Pago: o token fica SÓ nas variáveis de ambiente (Render > Environment), nunca no código.
+const MP_TOKEN = env.MP_ACCESS_TOKEN;
+const MP_BASE = env.MP_API_BASE || 'https://api.mercadopago.com';
+const MP_EMAIL = env.MP_PAYER_EMAIL || 'test_user_123@testuser.com';
+const MP_SECRET = env.MP_WEBHOOK_SECRET; // opcional: "assinatura secreta" dos webhooks
+let PUBLIC_ORIGIN = '';
+try {
+  PUBLIC_ORIGIN = new URL(env.DISCORD_REDIRECT_URI).origin;
+} catch {}
+if (!DEMO && !MP_TOKEN) console.error('AVISO: MP_ACCESS_TOKEN não definido. Depósitos por PIX vão falhar.');
 let db = { users: {}, deposits: {}, withdrawals: {} };
 try {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
@@ -247,47 +257,79 @@ function walletView(r) {
 }
 
 // ---------- carteira ----------
-async function createPixCharge(depositId) {
-  const dep = typeof depositId === 'object' ? depositId : db.deposits[depositId];
-  
-  if (!dep) {
-    console.error('Depósito não encontrado para ID:', depositId);
-    fail(404, 'Depósito não encontrado.');
-  }
-
-  const amountInReals = Number((dep.cents / 100).toFixed(2));
-
-  const response = await fetch('https://api.mercadopago.com/v1/payments', {
-    method: 'POST',
-    headers: {
-      'Authorization': 'Bearer APP_USR-2847981011426643-113018-0094beaa66ee37621b73487a80e90d95-1381955897',
-      'Content-Type': 'application/json',
-      'X-Idempotency-Key': `dep-${dep.id || Date.now()}`
-    },
-    body: JSON.stringify({
-      transaction_amount: amountInReals,
-      description: `Deposito ID ${dep.id}`,
-      payment_method_id: 'pix',
-      payer: {
-        email: 'test_user_123@testuser.com'
-      }
-    })
+async function mpFetch(pathname, opts = {}) {
+  if (!MP_TOKEN) fail(503, 'Depósito por PIX não configurado.');
+  const r = await fetch(MP_BASE + pathname, {
+    ...opts,
+    headers: { Authorization: 'Bearer ' + MP_TOKEN, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    signal: AbortSignal.timeout(15000),
   });
+  const data = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, data };
+}
 
-  const data = await response.json();
-
-  if (!response.ok) {
-    console.error('Erro detalhado do Mercado Pago:', JSON.stringify(data));
-    fail(500, 'Erro ao gerar o Pix real no Mercado Pago.');
-  }
-
-  const qrCodeData = data.point_of_interaction.transaction_data;
-
-  return {
-    copyPaste: qrCodeData.qr_code,
-    qr: `data:image/png;base64,${qrCodeData.qr_code_base64}`
+// Cria a cobrança PIX no Mercado Pago e devolve o "copia e cola" e o QR Code.
+async function createPixCharge(dep) {
+  const body = {
+    transaction_amount: Number((dep.cents / 100).toFixed(2)),
+    description: 'Deposito TOKENS.GG',
+    payment_method_id: 'pix',
+    external_reference: dep.id, // é assim que o pagamento volta para o depósito certo
+    payer: { email: MP_EMAIL },
   };
+  if (PUBLIC_ORIGIN.startsWith('https://')) body.notification_url = PUBLIC_ORIGIN + '/webhooks/pix';
+  const r = await mpFetch('/v1/payments', { method: 'POST', headers: { 'X-Idempotency-Key': 'dep-' + dep.id }, body: JSON.stringify(body) });
+  const td = r.data && r.data.point_of_interaction && r.data.point_of_interaction.transaction_data;
+  if (!r.ok || !td || !td.qr_code) {
+    console.error('Erro do Mercado Pago ao criar PIX:', r.status, JSON.stringify(r.data));
+    fail(502, 'Não foi possível gerar o PIX agora. Tente de novo em instantes.');
+  }
+  dep.mpId = String(r.data.id);
+  return { copyPaste: td.qr_code, qr: td.qr_code_base64 ? 'data:image/png;base64,' + td.qr_code_base64 : null };
+}
 
+// Pergunta ao Mercado Pago o que aconteceu com o pagamento e credita só se estiver aprovado.
+// Nunca confia no que chegou no webhook: o status e o valor vêm da API deles.
+async function settlePayment(paymentId) {
+  const id = String(paymentId || '');
+  if (!/^\d{1,20}$/.test(id)) return false;
+  const r = await mpFetch('/v1/payments/' + id);
+  if (!r.ok) return false;
+  const p = r.data;
+  const dep = db.deposits[String(p.external_reference || '')];
+  if (!dep || dep.mpId !== id) return false;
+  if (p.status === 'approved') {
+    if (Math.round(Number(p.transaction_amount) * 100) !== dep.cents) {
+      console.error(`Valor divergente no depósito ${dep.id}: esperado ${dep.cents} centavos, veio ${p.transaction_amount}`);
+      return false;
+    }
+    return creditDeposit(dep);
+  }
+  if (['cancelled', 'rejected', 'expired'].includes(p.status) && dep.status === 'pendente') {
+    dep.status = 'cancelado';
+    persist();
+  }
+  if (['refunded', 'charged_back'].includes(p.status) && dep.status === 'pago') console.error(`ATENÇÃO: depósito ${dep.id} foi ${p.status} no Mercado Pago depois de creditado.`);
+  return false;
+}
+
+// Rede de segurança: se o webhook atrasar ou falhar, o próprio saldo confere os PIX pendentes do jogador.
+const lastCheck = new Map();
+async function reconcile(rec) {
+  if (DEMO || !MP_TOKEN) return;
+  const now = Date.now();
+  if (now - (lastCheck.get(rec.id) || 0) < 4000) return;
+  lastCheck.set(rec.id, now);
+  const pend = Object.values(db.deposits)
+    .filter((d) => d.userId === rec.id && d.status === 'pendente' && d.mpId && now - d.t < 24 * 3600 * 1000)
+    .slice(-5);
+  for (const d of pend) {
+    try {
+      await settlePayment(d.mpId);
+    } catch (e) {
+      console.error('conferência do PIX falhou:', e.message);
+    }
+  }
 }
 
 function creditDeposit(dep) {
@@ -406,26 +448,23 @@ function prune(userId) {
 }
 
 const routes = {
-  'GET /api/wallet': ({ rec }) => walletView(rec),
+  'GET /api/wallet': async ({ rec }) => {
+    await reconcile(rec);
+    return walletView(rec);
+  },
 
   'POST /api/wallet/deposit': async ({ rec, body }) => {
-  const c = cents(body.amount);
-  if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
-  if (Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente').length >= 20) fail(429, 'Muitos depósitos pendentes.');
-  
-  // 1. Cria o depósito
-  const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
-
-  // 2. Salva o depósito na memória PRIMEIRO
-  db.deposits[dep.id] = dep;
-  persist();
-
-  // 3. Chama a função do Mercado Pago
-const pix = DEMO ? null : await createPixCharge(dep.id);
-
-return { id: dep.id, amount: c / 100, demo: DEMO, pix };
-
-},
+    const c = cents(body.amount);
+    if (!(c >= 1 && c <= 500000)) fail(400, 'Valor inválido (de R$ 0,01 a R$ 5.000,00).');
+    const abertos = Object.values(db.deposits).filter((d) => d.userId === rec.id && d.status === 'pendente' && Date.now() - d.t < 24 * 3600 * 1000).length;
+    if (abertos >= 20) fail(429, 'Muitos depósitos pendentes.');
+    const dep = { id: crypto.randomUUID(), userId: rec.id, cents: c, status: 'pendente', t: Date.now() };
+    // cria o PIX primeiro: se o Mercado Pago recusar, nada fica salvo
+    const pix = DEMO ? null : await createPixCharge(dep);
+    db.deposits[dep.id] = dep;
+    persist();
+    return { id: dep.id, amount: c / 100, demo: DEMO, pix };
+  },
   'POST /api/dev/deposit-confirm': ({ rec, body }) => {
     if (!DEMO) fail(404, 'Não encontrado.');
     const dep = db.deposits[String(body.id)];
@@ -651,40 +690,57 @@ async function handleApi(req, res, url) {
   const rec = db.users[user.id] || upsertUser(user);
   return json(res, 200, await h({ user, rec, body }));
 }
-// ---------- servidor ----------
-async function handleWebhook(req, res) {
-    try {
-        const body = await readBody(req);
-        console.log("Webhook recebido do Mercado Pago:", JSON.stringify(body));
-
-        const paymentId = body.data?.id || body.id;
-
-        if (paymentId) {
-            for (const userId in db.users) {
-                const user = db.users[userId];
-                if (user.deposits) {
-                    for (const depId in user.deposits) {
-                        const dep = user.deposits[depId];
-                        if (dep.status === 'pendente') {
-                            dep.status = 'pago';
-                            dep.paidAt = Date.now();
-                            user.balance += dep.cents;
-                            addTx(user, 'Depósito via PIX', dep.cents, 'Concluído');
-                            persist();
-                            console.log(`Depósito de R$ ${dep.cents / 100} creditado para o usuário ${userId}`);
-                        }
-                    }
-                }
-            }
-        }
-
-        return json(res, 200, { ok: true });
-    } catch (err) {
-        console.error("Erro no webhook:", err);
-        return json(res, 500, { error: "Erro interno" });
-    }
+// ---------- webhook do Mercado Pago ----------
+function checkMpSignature(req, url, dataId) {
+  const parts = {};
+  String(req.headers['x-signature'] || '').split(',').forEach((s) => {
+    const i = s.indexOf('=');
+    if (i > 0) parts[s.slice(0, i).trim()] = s.slice(i + 1).trim();
+  });
+  if (!parts.ts || !parts.v1) return false;
+  const id = String(url.searchParams.get('data.id') || dataId).toLowerCase();
+  const manifest = `id:${id};request-id:${req.headers['x-request-id'] || ''};ts:${parts.ts};`;
+  const mine = Buffer.from(crypto.createHmac('sha256', MP_SECRET).update(manifest).digest('hex'));
+  const got = Buffer.from(parts.v1);
+  return mine.length === got.length && crypto.timingSafeEqual(mine, got);
 }
-const url = new URL(req.url, 'http://' + req.headers.host);
+async function handleWebhook(req, res, url) {
+  let body = {};
+  try {
+    body = await readBody(req);
+  } catch {}
+  const q = url.searchParams;
+  const dataId = String((body && body.data && body.data.id) || q.get('data.id') || (q.get('topic') === 'payment' ? q.get('id') : '') || '');
+  if (MP_SECRET && !checkMpSignature(req, url, dataId)) fail(401, 'assinatura inválida');
+  if (dataId) {
+    try {
+      const ok = await settlePayment(dataId);
+      if (ok) console.log(`PIX ${dataId} confirmado e creditado.`);
+    } catch (e) {
+      console.error('erro no webhook:', e.message);
+      return json(res, 500, { error: 'erro interno' }); // o Mercado Pago tenta de novo mais tarde
+    }
+  }
+  return json(res, 200, { ok: true });
+}
+
+// ---------- servidor ----------
+const server = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  const url = new URL(req.url, 'http://localhost');
+  try {
+    if (url.pathname === '/auth/discord' && req.method === 'GET') return startAuth(req, res);
+    if (url.pathname === '/auth/discord/callback' && req.method === 'GET') return await finishAuth(req, res, url);
+    if (url.pathname === '/webhooks/pix' && req.method === 'POST') return await handleWebhook(req, res, url);
+    if (url.pathname.startsWith('/api/') && url.pathname !== '/api/me') return await handleApi(req, res, url);
+    if (url.pathname === '/auth/logout' && req.method === 'POST') {
+      const who = currentUser(req);
+      if (who) leaveParty(who.id);
+      setCookie(res, 'tk_session', '', 0);
+      res.writeHead(204);
+      return res.end();
+    }
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
       return user ? json(res, 200, { user }) : json(res, 401, { error: 'não autenticado' });
@@ -692,6 +748,12 @@ const url = new URL(req.url, 'http://' + req.headers.host);
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405);
     res.end('Método não permitido');
-    
+  } catch (e) {
+    if (e instanceof HttpError) return json(res, e.status, { error: e.message });
+    console.error('erro:', e.message);
+    if (url.pathname.startsWith('/auth/')) return redirect(res, '/?login=erro');
+    json(res, 500, { error: 'erro interno' });
+  }
+});
 
 server.listen(PORT, () => console.log(`TOKENS.GG em http://localhost:${PORT}`));
