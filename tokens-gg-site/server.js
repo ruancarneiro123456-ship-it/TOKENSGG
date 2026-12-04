@@ -184,13 +184,13 @@ function serveStatic(req, res, pathname) {
       res.writeHead(404);
       return res.end('Não encontrado');
     }
-    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
     res.end(req.method === 'HEAD' ? undefined : buf);
   });
 }
 
 // ---------- armazenamento (arquivo JSON, ok para começar; troque por Postgres/SQLite ao crescer) ----------
-const DEMO = env.DEMO === '1' || (!PROD && env.DEMO !== '0'); // PIX e resultados simulados
+const DEMO = env.DEMO === '1' && !PROD; // só para testes locais (PIX falso); nunca liga em produção
 const DATA_DIR = env.DATA_DIR || path.join(__dirname, 'data'); // no Render com Disk: DATA_DIR=/var/data
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const FEE_PCT = 10;
@@ -202,14 +202,15 @@ const MP_BASE = env.MP_API_BASE || 'https://api.mercadopago.com';
 const MP_EMAIL = env.MP_PAYER_EMAIL || 'test_user_123@testuser.com';
 const MP_SECRET = env.MP_WEBHOOK_SECRET; // opcional: "assinatura secreta" dos webhooks
 // Painel admin: IDs do Discord (separados por vírgula) de quem pode abrir /admin.html
-const ADMINS = new Set(String(env.ADMIN_IDS || '').split(',').map((x) => x.trim()).filter(Boolean));
+// aceita aspas, espaços, vírgulas, ponto e vírgula ou texto junto: só os números contam
+const ADMINS = new Set(String(env.ADMIN_IDS || '').match(/\d{5,25}/g) || []);
 if (!ADMINS.size) console.error('AVISO: ADMIN_IDS vazio. O painel /admin.html fica desativado.');
 let PUBLIC_ORIGIN = '';
 try {
   PUBLIC_ORIGIN = new URL(env.DISCORD_REDIRECT_URI).origin;
 } catch {}
 if (!DEMO && !MP_TOKEN) console.error('AVISO: MP_ACCESS_TOKEN não definido. Depósitos por PIX vão falhar.');
-let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {}, matches: {} };
+let db = { users: {}, deposits: {}, withdrawals: {}, disputes: {}, rooms: {} };
 try {
   db = { ...db, ...JSON.parse(fs.readFileSync(DB_FILE, 'utf8')) };
 } catch {}
@@ -349,143 +350,228 @@ function creditDeposit(dep) {
   persist();
   return true;
 }
-function holdFor(r, ref) {
-  const h = r.holds[ref];
-  if (!h) fail(404, 'Depósito da sala não encontrado.');
-  return h;
-}
-function refundHold(r, ref) {
-  const h = holdFor(r, ref);
-  const back = h.stake + BET_FEE_C;
-  r.balance += back;
-  delete r.holds[ref];
-  addTx(r, 'Estorno · sala cancelada', back);
-}
-
-// ---------- grupos (em memória) ----------
+// ---------- grupos, fila e salas (jogadores reais) ----------
 const TYPE_NAMES = ['Mid-game', 'Zone', 'Build'];
-const parties = new Map(); // id -> party
-const partyOf = new Map(); // userId -> partyId
-const epics = new Map(); // userId -> ID da Epic
+const INVITE_TIMEOUT_MS = Number(env.INVITE_TIMEOUT_MS) || 20 * 60 * 1000; // ninguém iniciou a partida: estorna
+const CLAIM_TIMEOUT_MS = Number(env.CLAIM_TIMEOUT_MS) || 30 * 60 * 1000; // adversário não respondeu: vai para a moderação
+const PLAY_TIMEOUT_MS = Number(env.PLAY_TIMEOUT_MS) || 3 * 3600 * 1000; // ninguém informou o resultado: moderação
+const TICKET_STALE_MS = Number(env.TICKET_STALE_MS) || 60 * 1000; // sumiu da fila (aba fechada): tira da fila
+const TICK_MS = Number(env.TICK_MS) || 3000;
+const parties = new Map(); // id -> grupo
+const partyOf = new Map(); // userId -> id do grupo
 const seen = new Map(); // userId -> último acesso
+const queues = new Map(); // "formato|tipo|aposta" -> [tickets]
+const ticketOf = new Map(); // userId -> ticket na fila
+const userRoom = new Map(); // userId -> id da sala (fica até a pessoa sair de uma sala encerrada)
+const notices = new Map(); // userId -> avisos para mostrar na tela
+const lastChat = new Map();
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const newCode = () => Array.from({ length: 6 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join('');
 const nameOf = (id) => (db.users[id] && db.users[id].name) || 'Jogador';
+const epicOf = (id) => (db.users[id] && db.users[id].epic) || '';
+const label = (p) => p.epic || nameOf(p.id);
+const money = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const prizeOf = (stake) => Math.floor((stake * 2 * (100 - FEE_PCT)) / 100); // por vencedor (centavos)
 function noteEpic(id, v) {
   const e = String(v || '').trim();
-  if (e.length >= 3 && e.length <= 32) epics.set(id, e);
-}
-const matches = new Map(Object.entries(db.matches)); // id -> sala compartilhada entre os grupos que foram pareados
-const DEP_MS = 3 * 60 * 1000; // prazo para todos depositarem; depois a sala é cancelada e estornada
-const qKey = (m) => m.mode + '|' + m.type + '|' + m.stake;
-const hasFunds = (id, stake) => Boolean(db.users[id]) && db.users[id].balance >= Math.round(stake * 100) + BET_FEE_C;
-// blocos que ficam no mesmo lado; grupo "dividido" tem dois blocos, em lados opostos
-function unitsOf(p) {
-  const split = p.play === 'split';
-  const A = p.members.filter((i) => !split || p.teams[i] !== 'B');
-  return split ? [A, p.members.filter((i) => p.teams[i] === 'B')] : [A];
-}
-const sides = (p, flip) => {
-  const u = unitsOf(p);
-  return [(flip ? u[1] : u[0]) || [], (flip ? u[0] : u[1]) || []];
-};
-// procura, na ordem da fila, grupos que completem exatamente os dois times (o mais antigo é obrigatório)
-function build(list, i, cap, a, b, picks) {
-  if (a === cap && b === cap) return picks;
-  if (i >= list.length) return null;
-  for (const flip of [false, true]) {
-    const [toA, toB] = sides(list[i], flip);
-    if (a + toA.length > cap || b + toB.length > cap) continue;
-    const r = build(list, i + 1, cap, a + toA.length, b + toB.length, picks.concat([{ p: list[i], flip }]));
-    if (r) return r;
+  if (e.length >= 3 && e.length <= 32 && db.users[id] && db.users[id].epic !== e) {
+    db.users[id].epic = e;
+    persist();
   }
-  return i > 0 ? build(list, i + 1, cap, a, b, picks) : null;
 }
-function cancelRoom(m) {
-  m.status = 'cancelled';
-  m.settled = true;
-  for (const x of m.players) {
-    const u = db.users[x.id];
-    if (u && u.holds[m.id]) refundHold(u, m.id);
+function notify(id, text) {
+  notices.set(id, (notices.get(id) || []).concat(text).slice(-3));
+}
+function activeRoom(userId) {
+  const r = db.rooms[userRoom.get(userId)];
+  return r && r.phase !== 'done' ? r : null;
+}
+function cancelBlocked(id) {
+  const now = Date.now();
+  const recent = ((db.users[id] && db.users[id].cancels) || []).filter((t) => now - t < 3600 * 1000);
+  return recent.length >= 3 && now - recent[recent.length - 1] < 15 * 60 * 1000;
+}
+
+// ----- fila -----
+function removeTicket(t) {
+  const q = queues.get(t.key);
+  if (q) {
+    const i = q.indexOf(t);
+    if (i >= 0) q.splice(i, 1);
+    if (!q.length) queues.delete(t.key);
   }
-  for (const p of parties.values()) if (p.match === m) p.match = null;
+  t.users.forEach((id) => {
+    if (ticketOf.get(id) === t) ticketOf.delete(id);
+  });
+}
+// Acha dois times de exatamente "mode" jogadores juntando tickets (um grupo nunca é separado).
+// Prefere o ticket mais antigo; se ele não encaixa, tenta o próximo.
+function findMatch(ts, mode) {
+  const n = ts.length;
+  for (let first = 0; first < n; first++) {
+    const asg = new Array(n).fill(0);
+    const go = (i, a, b) => {
+      if (i > first && a === mode && b === mode) return true;
+      if (i >= n) return false;
+      const s = ts[i].size;
+      if (i === first) {
+        if (a + s > mode) return false;
+        asg[i] = 1;
+        if (go(i + 1, a + s, b)) return true;
+        asg[i] = 0;
+        return false;
+      }
+      if (a + s <= mode) {
+        asg[i] = 1;
+        if (go(i + 1, a + s, b)) return true;
+      }
+      if (b + s <= mode) {
+        asg[i] = 2;
+        if (go(i + 1, a, b + s)) return true;
+      }
+      asg[i] = 0;
+      return go(i + 1, a, b);
+    };
+    if (go(0, 0, 0)) return { A: ts.filter((_, i) => asg[i] === 1), B: ts.filter((_, i) => asg[i] === 2) };
+  }
+  return null;
+}
+function tryMatch(key) {
+  for (let guard = 0; guard < 25; guard++) {
+    const q = queues.get(key);
+    if (!q || !q.length) return;
+    const head = q[0];
+    const m = findMatch(q.slice(0, 10), head.mode);
+    if (!m) return;
+    const res = createRoom(m.A.flatMap((t) => t.users), m.B.flatMap((t) => t.users), head.mode, head.type, head.stake);
+    const all = [...m.A, ...m.B];
+    if (res.lack) {
+      // alguém gastou o saldo enquanto esperava: sai da fila e os outros seguem
+      const bad = all.find((t) => t.users.includes(res.lack));
+      removeTicket(bad);
+      bad.users.forEach((id) => notify(id, 'Você saiu da fila: saldo insuficiente para a aposta.'));
+      continue;
+    }
+    all.forEach(removeTicket);
+  }
+}
+
+// ----- salas -----
+function roomMsg(r, text, who, uid) {
+  r.msgs.push({ t: Date.now(), sys: !who, who: who || '', uid: uid || '', text });
+  if (r.msgs.length > 300) r.msgs.splice(0, r.msgs.length - 300);
+}
+// A aposta (e a taxa de depósito) de TODOS é retida do saldo no momento em que a partida é encontrada.
+function createRoom(A, B, mode, type, stake) {
+  const ids = [...A, ...B];
+  const lack = ids.find((id) => !db.users[id] || db.users[id].balance < stake + BET_FEE_C);
+  if (lack) return { lack };
+  const r = {
+    id: crypto.randomUUID(), mode, type, stake, phase: 'invite', t: Date.now(), msgs: [], claim: null, outcome: null,
+    players: ids.map((id) => ({ id, team: A.includes(id) ? 'A' : 'B', epic: epicOf(id), ready: false })),
+  };
+  for (const id of ids) {
+    const u = db.users[id];
+    u.balance -= stake + BET_FEE_C;
+    u.holds[r.id] = { stake, mode, t: r.t };
+    addTx(u, `Aposta retida · Fortnite ${mode}v${mode}`, -stake, 'Retido', r.id);
+    addTx(u, 'Taxa de depósito', -BET_FEE_C);
+    userRoom.set(id, r.id);
+    ticketOf.delete(id);
+  }
+  db.rooms[r.id] = r;
+  roomMsg(r, `Partida encontrada! A aposta de ${money(stake)} (mais a taxa de ${money(BET_FEE_C)}) de cada jogador foi retida do saldo. Adicionem-se pelo ID da Epic, criem a partida no jogo e cada um marca "Estou no jogo".`);
+  persist();
+  return { room: r };
+}
+function settleRoom(r, result, by) {
+  if (r.phase === 'done') return;
+  const prize = prizeOf(r.stake);
+  let paid = 0;
+  let held = 0;
+  for (const p of r.players) {
+    const u = db.users[p.id];
+    const h = u && u.holds[r.id];
+    if (!h) continue;
+    delete u.holds[r.id];
+    held += h.stake;
+    const line = u.tx.find((t) => t.ref === r.id);
+    if (result === 'refund') {
+      const back = h.stake + BET_FEE_C;
+      u.balance += back;
+      if (line) line.st = 'Estornado';
+      addTx(u, 'Estorno · partida anulada', back, 'Concluído', r.id + ':r');
+    } else if (p.team === result) {
+      u.balance += prize;
+      paid += prize;
+      if (line) line.st = 'Concluído';
+      addTx(u, `Prêmio · Fortnite ${r.mode}v${r.mode}`, prize, 'Concluído', r.id + ':p');
+    } else if (line) line.st = 'Perdida';
+  }
+  r.phase = 'done';
+  r.outcome = { result, by, t: Date.now() };
+  r.house = result === 'refund' ? 0 : r.players.length * BET_FEE_C + held - paid;
+  roomMsg(r, result === 'refund' ? 'Partida anulada. As apostas foram devolvidas.' : 'Resultado confirmado. Os prêmios foram creditados aos vencedores.');
   persist();
 }
-function tickQueue() {
+function roomOf(user, phases) {
+  const r = db.rooms[userRoom.get(user.id)];
+  if (!r) fail(404, 'Você não está em uma sala.');
+  if (phases && !phases.includes(r.phase)) fail(409, 'Essa ação não está disponível agora.');
+  return r;
+}
+function roomView(r, uid) {
+  const me = r.players.find((p) => p.id === uid);
+  const myTeam = me ? me.team : 'A';
+  return {
+    id: r.id, mode: r.mode, type: r.type, stake: r.stake / 100, prize: prizeOf(r.stake) / 100, phase: r.phase, myTeam,
+    players: r.players.map((p) => ({ id: p.id, name: nameOf(p.id), epic: p.epic, team: p.team, ready: p.ready, me: p.id === uid })),
+    claim: r.claim ? { team: r.claim.team, by: nameOf(r.claim.by), mine: r.claim.team === myTeam } : null,
+    msgs: r.msgs.slice(-100).map((m) => ({ t: m.t, sys: m.sys, who: m.who, text: m.text, me: m.uid === uid })),
+    proofSent: Object.values(db.disputes).some((d) => d.ref === r.id && d.userId === uid),
+    outcome: r.outcome ? { result: r.outcome.result, won: r.outcome.result === 'refund' ? null : r.outcome.result === myTeam } : null,
+  };
+}
+// Roda a cada poucos segundos: tira quem sumiu da fila, forma partidas e resolve prazos vencidos.
+function tick() {
   const now = Date.now();
-  const waiting = [...parties.values()].filter((p) => p.match && p.match.status === 'queue');
-  for (const p of waiting) if (!p.members.every((id) => hasFunds(id, p.match.stake))) p.match = null; // ficou sem saldo: sai da fila
-  const groups = {};
-  for (const p of waiting) if (p.match) (groups[qKey(p.match)] = groups[qKey(p.match)] || []).push(p);
-  for (const list of Object.values(groups)) {
-    list.sort((x, y) => x.match.t - y.match.t);
-    while (list.length) {
-      const m0 = list[0].match;
-      const picks = build(list, 0, m0.mode, 0, 0, []);
-      if (!picks) {
-        list.shift();
-        continue;
-      }
-      const room = { id: crypto.randomUUID(), status: 'room', mode: m0.mode, type: m0.type, stake: m0.stake, total: m0.mode * 2, players: [], t: now };
-      for (const { p, flip } of picks) {
-        const [toA, toB] = sides(p, flip);
-        toA.forEach((id) => room.players.push({ id, team: 'A' }));
-        toB.forEach((id) => room.players.push({ id, team: 'B' }));
-        p.match = room;
-        list.splice(list.indexOf(p), 1);
-      }
-      matches.set(room.id, room);
-      db.matches[room.id] = room;
-      persist();
+  for (const t of new Set(ticketOf.values())) {
+    if (t.users.some((id) => now - (seen.get(id) || 0) > TICKET_STALE_MS)) {
+      removeTicket(t);
+      t.users.forEach((id) => notify(id, 'Você saiu da fila por inatividade.'));
     }
   }
-  for (const m of [...matches.values()]) {
-    if (m.status === 'room' && now - m.t > DEP_MS && !m.players.every((x) => db.users[x.id] && db.users[x.id].holds[m.id])) cancelRoom(m);
-    if (now - m.t > 7 * 24 * 3600 * 1000) {
-      matches.delete(m.id);
-      delete db.matches[m.id];
+  for (const key of [...queues.keys()]) tryMatch(key);
+  let changed = false;
+  for (const r of Object.values(db.rooms)) {
+    if (r.phase === 'invite' && now - r.t > INVITE_TIMEOUT_MS) {
+      roomMsg(r, 'Tempo esgotado: a partida não foi iniciada.');
+      settleRoom(r, 'refund', 'tempo esgotado');
+    } else if (r.phase === 'playing' && now - (r.playT || r.t) > PLAY_TIMEOUT_MS) {
+      r.phase = 'dispute';
+      r.disputeAt = now;
+      r.autoDispute = true;
+      roomMsg(r, 'Ninguém informou o resultado a tempo. A sala foi enviada à moderação e os valores ficam retidos.');
+      changed = true;
+    } else if (r.phase === 'awaiting' && now - r.claim.t > CLAIM_TIMEOUT_MS) {
+      r.phase = 'dispute';
+      r.disputeAt = now;
+      r.autoDispute = true;
+      roomMsg(r, 'O adversário não respondeu a tempo. A sala foi enviada à moderação e os valores ficam retidos.');
+      changed = true;
+    } else if (r.phase === 'done' && r.outcome && now - r.outcome.t > 14 * 24 * 3600 * 1000) {
+      delete db.rooms[r.id];
+      changed = true;
     }
   }
+  if (changed) persist();
 }
-function resolveMatch(m, winnerTeam) {
-  for (const x of m.players) {
-    const u = db.users[x.id];
-    const h = u && u.holds[m.id];
-    if (!h) continue;
-    if (winnerTeam === null) refundHold(u, m.id);
-    else {
-      if (x.team === winnerTeam) {
-        const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
-        u.balance += payout;
-        addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode} (moderação)`, payout);
-      }
-      delete u.holds[m.id];
-    }
-  }
-  m.settled = true;
-  if (winnerTeam === null) m.status = 'cancelled';
-  else m.loser = winnerTeam === 'A' ? 'B' : 'A';
+
+// ----- grupos -----
+function partyLocked(p) {
+  return p.members.some((id) => ticketOf.has(id) || activeRoom(id));
 }
-const foundIn = (m) => Math.min(m.total, [...parties.values()].filter((q) => q.match && q.match.status === 'queue' && qKey(q.match) === qKey(m)).reduce((n, q) => n + q.members.length, 0));
-function payWinners(rec, ref, h) {
-  const m = matches.get(ref);
-  const mine = m && m.players.find((x) => x.id === rec.id);
-  if (!mine || m.loser) return;
-  m.loser = mine.team;
-  m.settled = true;
-  const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
-  for (const x of m.players) {
-    const u = db.users[x.id];
-    if (!u || !u.holds[ref]) continue;
-    if (x.team !== mine.team) {
-      u.balance += payout;
-      addTx(u, `Prêmio · Fortnite ${m.mode}v${m.mode}`, payout);
-    }
-    delete u.holds[ref];
-  }
-}
-function partyView(userId) {
-  tickQueue();
+function partyBase(userId) {
   const p = parties.get(partyOf.get(userId));
   const invites = [];
   for (const q of parties.values()) {
@@ -493,37 +579,43 @@ function partyView(userId) {
     if (iv && Date.now() - iv.t < 10 * 60 * 1000) invites.push({ partyId: q.id, from: nameOf(q.leader) });
   }
   if (!p) return { party: null, invites };
-  const m = p.match;
   return {
     invites,
     party: {
-      id: p.id,
-      code: p.code,
-      leader: p.leader,
-      play: p.play,
-      members: p.members.map((id) => ({
-        id,
-        name: nameOf(id),
-        team: p.teams[id] || 'A',
-        epic: epics.get(id) || '',
-        dep: Boolean(m && m.status === 'room' && db.users[id] && db.users[id].holds[m.id]),
-      })),
+      id: p.id, code: p.code, leader: p.leader, play: p.play,
+      members: p.members.map((id) => ({ id, name: nameOf(id), team: p.teams[id] || 'A', epic: epicOf(id) })),
       invites: Object.keys(p.invites).map((id) => ({ id, name: nameOf(id) })),
-      match: m && {
-        id: m.id, status: m.status, mode: m.mode, type: m.type, stake: m.stake, total: m.total, loser: m.loser || null,
-        found: m.status === 'queue' ? foundIn(m) : m.total,
-        players: (m.players || []).map((x) => ({ id: x.id, name: nameOf(x.id), team: x.team, epic: epics.get(x.id) || '', dep: Boolean(db.users[x.id] && db.users[x.id].holds[m.id]) })),
-      },
     },
   };
 }
+// Tudo que a tela precisa de uma vez: grupo, fila, sala, saldo e avisos.
+function partyView(userId) {
+  const t = ticketOf.get(userId);
+  const r = db.rooms[userRoom.get(userId)];
+  const waiting = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  for (const q of queues.values()) for (const tk of q) waiting[tk.mode] += tk.size;
+  const notes = notices.get(userId) || [];
+  notices.delete(userId);
+  return {
+    ...partyBase(userId),
+    queue: t ? { mode: t.mode, type: t.type, stake: t.stake / 100, size: t.size, party: Boolean(t.partyId), elapsed: Date.now() - t.t, waiting: (queues.get(t.key) || []).reduce((a, x) => a + x.size, 0) } : null,
+    room: r ? roomView(r, userId) : null,
+    waiting,
+    notices: notes,
+    balance: db.users[userId] ? db.users[userId].balance / 100 : 0,
+  };
+}
 function leaveParty(userId) {
+  const t = ticketOf.get(userId);
+  if (t) {
+    removeTicket(t);
+    t.users.filter((id) => id !== userId).forEach((id) => notify(id, 'O grupo saiu da fila porque um jogador saiu.'));
+  }
   const p = parties.get(partyOf.get(userId));
   partyOf.delete(userId);
   if (!p) return;
   p.members = p.members.filter((id) => id !== userId);
   delete p.teams[userId];
-  if (p.match && p.match.status === 'queue') p.match = null;
   if (!p.members.length) return void parties.delete(p.id);
   if (p.leader === userId) p.leader = p.members[0];
 }
@@ -539,7 +631,8 @@ function leaderParty(userId) {
 }
 function joinParty(p, userId) {
   if (partyOf.has(userId)) fail(409, 'Você já está em um grupo. Saia dele antes.');
-  if (p.match) fail(409, 'O grupo está em uma partida.');
+  if (ticketOf.has(userId) || activeRoom(userId)) fail(409, 'Termine a fila ou a partida atual antes de entrar em um grupo.');
+  if (partyLocked(p)) fail(409, 'O grupo está na fila ou em uma partida.');
   if (p.members.length >= 4) fail(409, 'O grupo está cheio (máximo 4).');
   assignTeam(p, userId);
   p.members.push(userId);
@@ -554,9 +647,39 @@ function assignTeam(p, id) {
 }
 function prune(userId) {
   const p = parties.get(partyOf.get(userId));
-  if (!p || p.match) return;
+  if (!p || partyLocked(p)) return;
   for (const id of p.members.slice()) if (id !== userId && Date.now() - (seen.get(id) || 0) > 120000) leaveParty(id);
 }
+
+
+// Ao ligar o servidor: refaz os vínculos jogador→sala e devolve apostas retidas que ficaram sem sala (falha antiga).
+function recover() {
+  for (const r of Object.values(db.rooms)) if (r.phase !== 'done') r.players.forEach((p) => userRoom.set(p.id, r.id));
+  let n = 0;
+  for (const u of Object.values(db.users)) {
+    for (const ref of Object.keys(u.holds || {})) {
+      const r = db.rooms[ref];
+      if (r && r.phase !== 'done') continue;
+      const h = u.holds[ref];
+      delete u.holds[ref];
+      u.balance += h.stake + BET_FEE_C;
+      addTx(u, 'Estorno · aposta sem partida', h.stake + BET_FEE_C, 'Concluído', ref + ':o');
+      n++;
+    }
+  }
+  if (n) {
+    console.log(`Recuperação: ${n} aposta(s) retida(s) sem sala foram devolvidas.`);
+    persist();
+  }
+}
+recover();
+setInterval(() => {
+  try {
+    tick();
+  } catch (e) {
+    console.error('tick falhou:', e.stack || e.message);
+  }
+}, TICK_MS);
 
 // ---------- painel admin ----------
 function adminOnly(user) {
@@ -613,6 +736,19 @@ function adminDispute(d) {
     files: d.files.map((f) => ({ id: f.id, name: f.name, size: f.size, type: f.type, url: `/api/admin/evidence/${d.id}/${f.id}` })),
   };
 }
+function adminRooms() {
+  const side = (r, t) => r.players.filter((p) => p.team === t).map((p) => ({ ...userLabel(p.id), epic: p.epic }));
+  return Object.values(db.rooms)
+    .filter((r) => r.phase === 'dispute')
+    .sort((a, b) => (a.disputeAt || a.t) - (b.disputeAt || b.t))
+    .map((r) => ({
+      id: r.id, mode: r.mode, type: r.type, stake: r.stake / 100, prize: prizeOf(r.stake) / 100, t: r.t, disputeAt: r.disputeAt || null,
+      auto: Boolean(r.autoDispute), claim: r.claim ? { team: r.claim.team, by: nameOf(r.claim.by) } : null,
+      teams: { A: side(r, 'A'), B: side(r, 'B') },
+      msgs: r.msgs.slice(-40).map((m) => ({ t: m.t, who: m.who, text: m.text })),
+      disputes: Object.values(db.disputes).filter((d) => d.ref === r.id).sort((a, b) => a.t - b.t).map(adminDispute),
+    }));
+}
 function adminDisputes() {
   const all = Object.values(db.disputes);
   return {
@@ -639,8 +775,13 @@ const routes = {
         held: users.reduce((a, u) => a + Object.values(u.holds || {}).reduce((x, h) => x + h.stake, 0), 0) / 100,
         players: users.length,
         disputesOpen: Object.values(db.disputes).filter((d) => d.status === 'aberta').length,
+        roomsDispute: Object.values(db.rooms).filter((r) => r.phase === 'dispute').length,
+        roomsActive: Object.values(db.rooms).filter((r) => r.phase !== 'done').length,
+        inQueue: ticketOf.size,
+        revenue: Object.values(db.rooms).reduce((a, r) => a + (r.house || 0), 0) / 100,
       },
       disputes: adminDisputes(),
+      rooms: adminRooms(),
       pending: pend.map(adminWithdrawal),
       history: ws.filter((w) => w.status !== 'pendente').sort((a, b) => (b.doneAt || b.t) - (a.doneAt || a.t)).slice(0, 100).map(adminWithdrawal),
       deposits: deps.sort((a, b) => b.t - a.t).slice(0, 50).map((d) => ({ id: d.id, t: d.t, paidAt: d.paidAt || null, amount: d.cents / 100, status: d.status, user: userLabel(d.userId) })),
@@ -661,45 +802,51 @@ const routes = {
     persist();
     return { ok: true };
   },
-  'POST /api/admin/dispute/resolve': ({ user, body }) => {
+  'POST /api/admin/room/resolve': ({ user, body }) => {
     adminOnly(user);
-    const d = db.disputes[String(body.id)];
-    if (!d) fail(404, 'Contestação não encontrada.');
-    if (d.status !== 'aberta') fail(409, 'Essa contestação já foi analisada.');
-    const m = matches.get(d.ref);
-    if (!m) fail(404, 'A sala dessa contestação não existe mais. Use "Marcar como analisada" e acerte o saldo manualmente.');
-    if (m.settled) fail(409, 'A sala já foi liquidada.');
-    const mine = m.players.find((x) => x.id === d.userId);
-    if (!mine) fail(409, 'O autor da contestação não está nessa sala.');
-    const other = mine.team === 'A' ? 'B' : 'A';
-    const winner = { contestant: mine.team, opponent: other, refund: null }[body.decision];
-    if (winner === undefined) fail(400, 'Decisão inválida.');
-    resolveMatch(m, winner);
-    d.status = 'analisada';
-    d.doneAt = Date.now();
-    d.by = user.id;
-    d.note = ({ contestant: 'Decidido a favor de quem contestou. ', opponent: 'Decidido a favor do adversário. ', refund: 'Todos estornados. ' }[body.decision] + String(body.note || '').trim()).slice(0, 300);
+    const r = db.rooms[String(body.id)];
+    if (!r) fail(404, 'Sala não encontrada.');
+    if (r.phase === 'done') fail(409, 'Essa sala já foi encerrada.');
+    const result = String(body.result);
+    if (!['A', 'B', 'refund'].includes(result)) fail(400, 'Resultado inválido.');
+    const note = String(body.note || '').trim().slice(0, 300);
+    roomMsg(r, `Moderação: ${result === 'refund' ? 'partida anulada e apostas devolvidas' : `vitória do time ${result}`}.${note ? ' ' + note : ''}`);
+    settleRoom(r, result, 'admin ' + user.id);
+    for (const d of Object.values(db.disputes)) {
+      if (d.ref === r.id && d.status === 'aberta') {
+        d.status = 'analisada';
+        d.doneAt = Date.now();
+        d.by = user.id;
+        if (note) d.note = note;
+      }
+    }
     persist();
+    console.log(`SALA ${r.id} resolvida por admin ${user.id}: ${result}`);
     return { ok: true };
   },
   'POST /api/dispute/create': ({ user, body }) => {
-    const ref = String(body.ref || '');
-    if (!/^[\w-]{1,40}$/.test(ref)) fail(400, 'Referência inválida.');
+    const r = db.rooms[String(body.ref || '')];
+    const me = r && r.players.find((p) => p.id === user.id);
+    if (!me) fail(404, 'Partida não encontrada.');
+    if (!['awaiting', 'dispute'].includes(r.phase)) fail(409, 'Esta partida não pode ser contestada agora.');
+    if (r.phase === 'awaiting' && r.claim.team === me.team) fail(409, 'Aguarde o adversário responder.');
     const desc = String(body.desc || '').trim().slice(0, 800);
     if (desc.length < 10) fail(400, 'Descreva o que aconteceu em pelo menos 10 caracteres.');
-    const mine = Object.values(db.disputes).filter((x) => x.userId === user.id);
-    if (mine.some((x) => x.ref === ref)) fail(409, 'Você já contestou esta partida.');
-    if (mine.filter((x) => Date.now() - x.t < 24 * 3600 * 1000).length >= 10) fail(429, 'Muitas contestações hoje.');
-    const m = body.match && typeof body.match === 'object' ? body.match : {};
+    if (Object.values(db.disputes).some((x) => x.userId === user.id && x.ref === r.id)) fail(409, 'Você já enviou a contestação desta partida.');
     const str = (v, n) => String(v == null ? '' : v).slice(0, n);
     const d = {
-      id: crypto.randomUUID(), userId: user.id, ref, reason: str(body.reason, 120), desc, files: [], status: 'aberta', t: Date.now(),
+      id: crypto.randomUUID(), userId: user.id, ref: r.id, reason: str(body.reason, 120), desc, files: [], status: 'aberta', t: Date.now(),
       match: {
-        mode: Number(m.mode) || 0, type: str(m.type, 20), stake: Number(m.stake) || 0, claimedBy: str(m.claimedBy, 40),
-        opponents: (Array.isArray(m.opponents) ? m.opponents : []).slice(0, 4).map((x) => str(x, 40)),
+        mode: r.mode, type: r.type, stake: r.stake / 100, claimedBy: r.claim ? str(label(r.players.find((p) => p.id === r.claim.by)), 40) : '',
+        opponents: r.players.filter((p) => p.team !== me.team).slice(0, 4).map((p) => str(label(p), 40)),
       },
     };
     db.disputes[d.id] = d;
+    if (r.phase === 'awaiting') {
+      r.phase = 'dispute';
+      r.disputeAt = Date.now();
+      roomMsg(r, `${nameOf(user.id)} contestou o resultado. A moderação vai analisar as provas e decidir.`);
+    }
     persist();
     return { id: d.id };
   },
@@ -743,52 +890,118 @@ const routes = {
     return walletView(rec);
   },
 
-  'POST /api/match/hold': ({ rec, body }) => {
-    const ref = String(body.ref || '');
-    if (!/^[\w-]{1,40}$/.test(ref)) fail(400, 'Referência inválida.');
+  // ----- fila e salas (jogadores reais) -----
+  'POST /api/queue/join': ({ user, body }) => {
     const mode = Number(body.mode);
-    if (![1, 2, 3, 4].includes(mode)) fail(400, 'Formato inválido.');
     const stake = cents(body.stake);
+    if (![1, 2, 3, 4].includes(mode) || !TYPE_NAMES.includes(body.type)) fail(400, 'Configuração inválida.');
     if (!(stake >= 100 && stake <= 100000)) fail(400, 'Aposta inválida (R$ 1,00 a R$ 1.000,00).');
-    const room = matches.get(ref);
-    if (!room || room.status !== 'room' || !room.players.some((x) => x.id === rec.id)) fail(404, 'Sala não encontrada.');
-    if (room.mode !== mode || cents(room.stake) !== stake) fail(400, 'Aposta diferente da sala.');
-    if (rec.holds[ref]) fail(409, 'Você já depositou nesta sala.');
-    if (rec.balance < stake + BET_FEE_C) fail(402, 'Saldo insuficiente.');
-    rec.balance -= stake + BET_FEE_C;
-    rec.holds[ref] = { stake, mode, t: Date.now() };
-    addTx(rec, `Aposta retida · Fortnite ${mode}v${mode}`, -stake, 'Retido');
-    addTx(rec, 'Taxa de depósito', -BET_FEE_C);
-    persist();
-    return walletView(rec);
+    noteEpic(user.id, body.epic);
+    const p = parties.get(partyOf.get(user.id));
+    if (p && p.leader !== user.id) fail(403, 'Só o líder do grupo pode entrar na fila.');
+    const ids = p ? p.members.slice() : [user.id];
+    for (const id of ids) {
+      if (ticketOf.has(id)) fail(409, id === user.id ? 'Você já está na fila.' : `${nameOf(id)} já está na fila.`);
+      if (activeRoom(id)) fail(409, id === user.id ? 'Você já está em uma partida. Termine-a primeiro.' : `${nameOf(id)} ainda está em uma partida.`);
+      if (cancelBlocked(id)) fail(429, id === user.id ? 'Você cancelou partidas demais. Aguarde alguns minutos.' : `${nameOf(id)} cancelou partidas demais e precisa aguardar.`);
+      if (!epicOf(id)) fail(400, id === user.id ? 'Informe seu ID da Epic.' : `${nameOf(id)} ainda não informou o ID da Epic.`);
+      const u = db.users[id];
+      if (!u || u.balance < stake + BET_FEE_C) {
+        fail(402, id === user.id ? `Saldo insuficiente: a aposta de ${money(stake)} mais a taxa de ${money(BET_FEE_C)} precisam estar no saldo. Faça um depósito.` : `${nameOf(id)} não tem saldo suficiente para esta aposta.`);
+      }
+    }
+    if (p && p.play === 'split') {
+      const A = ids.filter((id) => p.teams[id] !== 'B');
+      const B = ids.filter((id) => p.teams[id] === 'B');
+      if (A.length !== mode || B.length !== mode) fail(409, `Para dividir o grupo, cada time precisa ter ${mode} jogador(es) do próprio grupo (${mode}v${mode}). Hoje: ${A.length} x ${B.length}.`);
+      const res = createRoom(A, B, mode, body.type, stake);
+      if (res.lack) fail(402, 'Alguém do grupo ficou sem saldo. Tente novamente.');
+      return partyView(user.id);
+    }
+    if (ids.length > mode) fail(409, `O grupo tem ${ids.length} jogadores: escolha ${ids.length}v${ids.length} ou maior.`);
+    const t = { key: `${mode}|${body.type}|${stake}`, mode, type: body.type, stake, users: ids, size: ids.length, partyId: p ? p.id : null, t: Date.now() };
+    if (!queues.has(t.key)) queues.set(t.key, []);
+    queues.get(t.key).push(t);
+    ids.forEach((id) => {
+      ticketOf.set(id, t);
+      seen.set(id, Date.now());
+    });
+    tryMatch(t.key);
+    return partyView(user.id);
   },
-  'POST /api/match/refund': ({ rec, body }) => {
-    refundHold(rec, String(body.ref || ''));
-    persist();
-    return walletView(rec);
+  'POST /api/queue/cancel': ({ user }) => {
+    const t = ticketOf.get(user.id);
+    if (t) {
+      removeTicket(t);
+      t.users.filter((id) => id !== user.id).forEach((id) => notify(id, `${nameOf(user.id)} saiu da fila.`));
+    }
+    return partyView(user.id);
   },
-  'POST /api/match/refund-stale': ({ rec }) => {
-    // Salas ainda vivem no navegador: ao recarregar a página, depósitos retidos voltam para o saldo.
-    const refs = Object.keys(rec.holds).filter((ref) => !matches.has(ref));
-    refs.forEach((ref) => refundHold(rec, ref));
-    if (refs.length) persist();
-    return { ...walletView(rec), refunded: refs.length };
+  'POST /api/room/chat': ({ user, body }) => {
+    const r = roomOf(user);
+    if (r.phase === 'done') fail(409, 'A sala foi encerrada.');
+    const text = String(body.text || '').trim().slice(0, 300);
+    if (!text) fail(400, 'Mensagem vazia.');
+    if (Date.now() - (lastChat.get(user.id) || 0) < 600) fail(429, 'Devagar!');
+    lastChat.set(user.id, Date.now());
+    roomMsg(r, text, nameOf(user.id), user.id);
+    return { ok: true };
   },
-  'POST /api/match/settle': ({ rec, body }) => {
-    const ref = String(body.ref || '');
-    const h = holdFor(rec, ref);
-    if (body.outcome === 'win') {
-      if (!DEMO) fail(501, 'Resultados reais dependem do matchmaking e da moderação, ainda não implementados.');
-      const payout = Math.floor((h.stake * 2 * (100 - FEE_PCT)) / 100);
-      rec.balance += payout;
-      addTx(rec, `Prêmio · Fortnite ${h.mode}v${h.mode}`, payout);
-    } else if (body.outcome !== 'lose') fail(400, 'Resultado inválido.');
-    else payWinners(rec, ref, h);
-    delete rec.holds[ref];
+  'POST /api/room/ready': ({ user, body }) => {
+    const r = roomOf(user, ['invite']);
+    noteEpic(user.id, body.epic);
+    const me = r.players.find((p) => p.id === user.id);
+    me.ready = true;
+    me.epic = epicOf(user.id);
+    roomMsg(r, `${nameOf(user.id)} está no jogo.`);
+    if (r.players.every((p) => p.ready)) {
+      r.phase = 'playing';
+      r.playT = Date.now();
+      roomMsg(r, 'Todos estão no jogo. Boa partida! Quando terminar, o vencedor informa o resultado aqui.');
+    }
     persist();
-    return walletView(rec);
+    return partyView(user.id);
+  },
+  'POST /api/room/result': ({ user, body }) => {
+    const r = roomOf(user, ['playing', 'awaiting']);
+    const me = r.players.find((p) => p.id === user.id);
+    const other = me.team === 'A' ? 'B' : 'A';
+    if (body.won === false) {
+      roomMsg(r, `${nameOf(user.id)} reconheceu a derrota.`);
+      settleRoom(r, other, `derrota reconhecida por ${nameOf(user.id)}`);
+    } else if (body.won === true) {
+      if (r.phase === 'awaiting') fail(409, r.claim.team === me.team ? 'Você já declarou a vitória. Aguarde o adversário.' : 'O adversário já declarou vitória: aceite ou conteste.');
+      r.phase = 'awaiting';
+      r.claim = { team: me.team, by: user.id, t: Date.now() };
+      roomMsg(r, `${nameOf(user.id)} declarou a vitória do time ${me.team}. O adversário precisa confirmar ou contestar.`);
+      persist();
+    } else fail(400, 'Resultado inválido.');
+    return partyView(user.id);
+  },
+  'POST /api/room/accept': ({ user }) => {
+    const r = roomOf(user, ['awaiting']);
+    const me = r.players.find((p) => p.id === user.id);
+    if (me.team === r.claim.team) fail(409, 'Só o adversário pode confirmar.');
+    roomMsg(r, `${nameOf(user.id)} confirmou o resultado.`);
+    settleRoom(r, r.claim.team, `confirmado por ${nameOf(user.id)}`);
+    return partyView(user.id);
+  },
+  'POST /api/room/cancel': ({ user }) => {
+    const r = roomOf(user, ['invite']);
+    const u = db.users[user.id];
+    u.cancels = (u.cancels || []).filter((t) => Date.now() - t < 3600 * 1000).concat(Date.now());
+    roomMsg(r, `${nameOf(user.id)} cancelou a partida antes de começar.`);
+    settleRoom(r, 'refund', `cancelada por ${nameOf(user.id)}`);
+    return partyView(user.id);
+  },
+  'POST /api/room/leave': ({ user }) => {
+    const r = db.rooms[userRoom.get(user.id)];
+    if (r && r.phase !== 'done') fail(409, 'A partida ainda não terminou.');
+    userRoom.delete(user.id);
+    return partyView(user.id);
   },
 
+  // ----- grupos -----
   'GET /api/party': ({ user }) => {
     seen.set(user.id, Date.now());
     prune(user.id);
@@ -796,8 +1009,9 @@ const routes = {
   },
   'POST /api/party/create': ({ user, body }) => {
     if (partyOf.has(user.id)) fail(409, 'Você já está em um grupo.');
+    if (ticketOf.has(user.id) || activeRoom(user.id)) fail(409, 'Termine a fila ou a partida atual antes de criar um grupo.');
     noteEpic(user.id, body.epic);
-    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, match: null, play: 'together', teams: { [user.id]: 'A' } };
+    const p = { id: crypto.randomUUID(), code: newCode(), leader: user.id, members: [user.id], invites: {}, play: 'together', teams: { [user.id]: 'A' } };
     parties.set(p.id, p);
     partyOf.set(user.id, p.id);
     return partyView(user.id);
@@ -843,7 +1057,7 @@ const routes = {
     const p = leaderParty(user.id);
     const id = String(body.userId);
     if (id === user.id || !p.members.includes(id)) fail(400, 'Jogador inválido.');
-    if (p.match) fail(409, 'O grupo está em uma partida.');
+    if (partyLocked(p)) fail(409, 'O grupo está na fila ou em uma partida.');
     leaveParty(id);
     return partyView(user.id);
   },
@@ -851,51 +1065,19 @@ const routes = {
     noteEpic(user.id, body.epic);
     return partyView(user.id);
   },
-  'POST /api/party/queue': ({ user, body }) => {
-    const p = leaderParty(user.id);
-    if (p.match) fail(409, 'O grupo já está em uma fila ou partida.');
-    const mode = Number(body.mode);
-    const stake = Number(body.stake);
-    if (![1, 2, 3, 4].includes(mode) || !TYPE_NAMES.includes(body.type) || !(stake >= 1 && stake <= 1000)) fail(400, 'Configuração inválida.');
-    const split = p.play === 'split';
-    const teams = {};
-    p.members.forEach((id) => (teams[id] = split ? p.teams[id] || 'A' : 'A'));
-    const nA = p.members.filter((id) => teams[id] === 'A').length;
-    const nB = p.members.length - nA;
-    if (split) {
-      if (p.members.length < 2) fail(409, 'Para dividir o grupo em dois times são necessários ao menos 2 jogadores.');
-      if (!nA || !nB) fail(409, 'Cada time precisa de ao menos 1 jogador do grupo.');
-      if (Math.max(nA, nB) > mode) fail(409, `Um time tem ${Math.max(nA, nB)} jogadores e não cabe em ${mode}v${mode}. Escolha um formato maior ou reorganize os times.`);
-    } else if (p.members.length > mode) {
-      fail(409, `O grupo tem ${p.members.length} jogadores: escolha ${p.members.length}v${p.members.length} ou maior.`);
-    }
-    const poor = p.members.find((id) => !hasFunds(id, stake));
-    if (poor) fail(402, poor === user.id ? `Saldo insuficiente. Você precisa de R$ ${(stake + BET_FEE_C / 100).toFixed(2).replace('.', ',')} (aposta + taxa de depósito).` : `${nameOf(poor)} não tem saldo para essa aposta.`);
-    p.match = { id: crypto.randomUUID(), status: 'queue', mode, type: body.type, stake, total: mode * 2, t: Date.now() };
-    return partyView(user.id);
-  },
   'POST /api/party/play': ({ user, body }) => {
     const p = leaderParty(user.id);
-    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    if (partyLocked(p)) fail(409, 'O grupo está na fila ou em uma partida.');
     if (!['together', 'split'].includes(body.play)) fail(400, 'Modo inválido.');
     p.play = body.play;
     return partyView(user.id);
   },
   'POST /api/party/team': ({ user, body }) => {
     const p = leaderParty(user.id);
-    if (p.match) fail(409, 'O grupo está em uma fila ou partida.');
+    if (partyLocked(p)) fail(409, 'O grupo está na fila ou em uma partida.');
     const id = String(body.userId);
     if (!p.members.includes(id)) fail(400, 'Jogador inválido.');
     p.teams[id] = p.teams[id] === 'B' ? 'A' : 'B';
-    return partyView(user.id);
-  },
-  'POST /api/party/queue/cancel': ({ user }) => {
-    const p = leaderParty(user.id);
-    if (p.match && p.match.status === 'queue') p.match = null;
-    return partyView(user.id);
-  },
-  'POST /api/party/match/close': ({ user }) => {
-    leaderParty(user.id).match = null;
     return partyView(user.id);
   },
 };
@@ -946,6 +1128,7 @@ async function handleApi(req, res, url) {
   const h = routes[req.method + ' ' + url.pathname];
   if (!h) fail(404, 'Rota inexistente.');
   const rec = db.users[user.id] || upsertUser(user);
+  seen.set(user.id, Date.now());
   return json(res, 200, await h({ user, rec, body }));
 }
 // ---------- webhook do Mercado Pago ----------
@@ -1083,7 +1266,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/me' && req.method === 'GET') {
       const user = currentUser(req);
-      return user ? json(res, 200, { user: { ...user, admin: ADMINS.has(String(user.id)) } }) : json(res, 401, { error: 'não autenticado' });
+      return user ? json(res, 200, { user: { ...user, admin: ADMINS.has(String(user.id)) }, adminConfigured: ADMINS.size > 0, demo: DEMO }) : json(res, 401, { error: 'não autenticado' });
     }
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res, url.pathname);
     res.writeHead(405);
